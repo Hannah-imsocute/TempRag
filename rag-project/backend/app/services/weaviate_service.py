@@ -2,7 +2,7 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from app.schemas import Document, RetrievedChunk
+from app.schemas import RetrievedChunk
 from weaviate import WeaviateAsyncClient
 from weaviate.classes.config import DataType, Property
 from weaviate.classes.data import DataObject
@@ -110,34 +110,26 @@ class WeaviateService:
             if result.matches == result.successful:
                 return
 
-    # UUID 및 파일명 역색인으로 후보를 한정한 뒤 레거시 파일명은 다시 정확히 대조합니다.
-    async def search(
-        self, vector: list[float], limit: int, documents: list[Document], max_distance: float,
-    ) -> list[RetrievedChunk]:
-        if not documents:
-            return []
-        by_id = {str(doc.id): doc for doc in documents}
-        by_name = {doc.filename: doc for doc in documents if doc.legacy}
-        filters = [Filter.by_property("pdfDocumentId").contains_any([doc.id for doc in documents])]
-        filters.extend(Filter.by_property("pdfFileName").equal(name) for name in by_name)
+    # 질문 벡터와 가까운 청크를 공통 형식으로 반환합니다.
+    async def search(self, vector: list[float], limit: int) -> list[RetrievedChunk]:
         collection = self.client.collections.use(self.collection)
         response = await collection.query.near_vector(
-            filters=Filter.any_of(filters),
-            near_vector=vector, distance=max_distance,
+            near_vector=vector,
             limit=limit,
             return_metadata=MetadataQuery(distance=True),
         )
         found: list[RetrievedChunk] = []
         for obj in response.objects:
             props = obj.properties or {}
-            raw_id = props.get("pdfDocumentId")
-            doc = by_id.get(str(raw_id)) if raw_id else by_name.get(props.get("pdfFileName"))
-            if doc is None:
-                continue
             text = extract_text(props, self.text_property)
             if not text:
                 continue
             metadata = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
+            title = (
+                first_nonempty(props, "pdfFileName", "file_name", "filename", "document_name", "source", "title")
+                or first_nonempty(metadata, "file_name", "filename", "document_name", "source", "title")
+                or "학교 규정 문서"
+            )
             page = first_nonempty(props, "pdfPageNumber", "page_label", "page", "page_number") or first_nonempty(
                 metadata, "page_label", "page", "page_number"
             )
@@ -145,10 +137,10 @@ class WeaviateService:
             found.append(
                 RetrievedChunk(
                     text=text,
-                    title=doc.filename,
+                    title=str(title),
                     page=str(page) if page is not None else None,
-                    distance=float(distance) if distance is not None else None,
-                    document_id=doc.id,
+                    distance=round(float(distance), 4) if distance is not None else None,
+                    document_id=UUID(str(props["pdfDocumentId"])) if props.get("pdfDocumentId") else None,
                     pdf_filename=props.get("pdfFileName"),
                 )
             )

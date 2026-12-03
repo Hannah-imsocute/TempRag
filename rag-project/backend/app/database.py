@@ -26,17 +26,6 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE INDEX IF NOT EXISTS conversations_user_updated ON conversations(user_id, updated_at DESC);
 
-CREATE TABLE IF NOT EXISTS conversation_state (
-    conversation_id uuid PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
-    current_topic text NOT NULL,
-    active_document_ids uuid[] NOT NULL DEFAULT '{}',
-    last_search_query text NOT NULL,
-    last_referenced_document_ids uuid[] NOT NULL DEFAULT '{}',
-    pending_question text NOT NULL DEFAULT '',
-    status text NOT NULL CHECK (status IN ('answered', 'no_evidence', 'clarify', 'incomplete')),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
 CREATE TABLE IF NOT EXISTS messages (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
