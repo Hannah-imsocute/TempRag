@@ -336,6 +336,8 @@ button:disabled { cursor: default; opacity: .52; }
   font-size: .75rem;
 }
 .source-chip svg { flex: none; }
+.pdf-link { color: var(--accent); text-decoration: underline; text-underline-offset: .2em; }
+.pdf-link:hover { background-color: var(--accent-soft); }
 
 .typing-indicator, .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #6c74d3; }
 .typing-indicator { margin-block: 7px; }

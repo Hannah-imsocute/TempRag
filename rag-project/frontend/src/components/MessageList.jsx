@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BookOpenText, FileText } from 'lucide-react';
+import { pdfUrl } from '../api/pdfs';
 
 // 질문, 답변, 출처를 대화 순서대로 표시합니다.
 export default function MessageList({ messages, status }) {
@@ -32,12 +33,19 @@ export default function MessageList({ messages, status }) {
               {message.role === 'assistant' && message.sources?.length > 0 && (
                 <div className="sources-list">
                   <div className="sources-heading">참고한 학교 규정</div>
-                  {message.sources.map((source) => (
-                    <span className="source-chip" key={source.index}>
-                      <FileText size={14} aria-hidden="true" />
-                      <span>[{source.index}] {source.title}{source.page ? ` · ${source.page}쪽` : ''}</span>
-                    </span>
-                  ))}
+                  {message.sources.map((source) => {
+                    const label = `[${source.index}] ${source.title}${source.page ? ` · ${source.page}쪽` : ''}`;
+                    return source.document_id ? (
+                      <a className="source-chip pdf-link" href={pdfUrl(source.document_id, source.page)}
+                        target="_blank" rel="noopener" title="PDF 새 탭에서 열기" key={source.index}>
+                        <FileText size={14} aria-hidden="true" />{label}
+                      </a>
+                    ) : (
+                      <span className="source-chip" key={source.index}>
+                        <FileText size={14} aria-hidden="true" />{label}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
               {message.role === 'assistant' && index === messages.length - 1 && status && (

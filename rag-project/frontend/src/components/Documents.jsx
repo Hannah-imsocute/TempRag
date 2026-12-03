@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileText, FileUp, Search, Trash2, Upload } from 'lucide-react';
 import { requestJson } from '../api/request';
+import { pdfUrl } from '../api/pdfs';
 
 const dateFormat = new Intl.DateTimeFormat('ko-KR', { dateStyle: 'medium' });
 const statusNames = { ready: '등록됨', indexing: '색인 중', deleting: '삭제 진행 중' };
@@ -137,7 +138,10 @@ export default function Documents() {
                       <span className="document-name">
                         <FileText size={18} aria-hidden="true" />
                         <span>
-                          <span>{document.filename}</span>
+                          {document.status === 'ready' ? (
+                            <a className="pdf-link" href={pdfUrl(document.id)} target="_blank" rel="noopener"
+                              title="PDF 새 탭에서 열기">{document.filename}</a>
+                          ) : <span>{document.filename}</span>}
                           <span className="document-mobile-meta">{registeredOn} · {size}</span>
                         </span>
                       </span>

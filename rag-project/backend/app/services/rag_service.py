@@ -77,7 +77,10 @@ class RagService:
         candidates = await self.weaviate.search(vector, limit * 3)
         chunks = (await visible_chunks(candidates))[:limit]
         sources = [
-            {"index": index, "title": chunk.title, "page": chunk.page, "distance": chunk.distance}
+            {
+                "index": index, "title": chunk.title, "page": chunk.page, "distance": chunk.distance,
+                **({"document_id": str(chunk.document_id)} if chunk.document_id else {}),
+            }
             for index, chunk in enumerate(chunks, start=1)
         ]
         yield "sources", {"items": sources}

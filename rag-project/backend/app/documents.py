@@ -9,9 +9,10 @@ from uuid import UUID, uuid4
 from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from pypdf.errors import PyPdfError
 
-from app.auth import Admin
+from app.auth import Admin, User
 from app.database import operation
 from app.services.ollama_service import EmbeddingError
 from app.services.rag_service import read_pdf_chunks
@@ -61,6 +62,27 @@ async def list_pdfs(
     return await request.app.state.db.fetch(
         f"""SELECT {FIELDS} FROM pdf_documents WHERE strpos(lower(filename), lower($1)) > 0 OR $1 = ''
             ORDER BY {ORDER[sort]}, id""", q.strip(),
+    )
+
+
+# 로그인한 사용자가 볼 수 있는 PDF 원본을 브라우저에 표시합니다.
+@router.head("/{document_id}/file", include_in_schema=False)
+@router.get("/{document_id}/file", response_class=FileResponse)
+async def open_pdf(document_id: UUID, request: Request, user: User):
+    state = request.app.state
+    filename = await state.db.fetchval(
+        """SELECT filename FROM pdf_documents
+           WHERE id=$1 AND status='ready' AND (collection=$2 OR $3::boolean)""",
+        document_id, state.settings.weaviate_collection, user["role"] == "admin",
+    )
+    if not filename or Path(filename).suffix.lower() != ".pdf" or any(c in filename for c in ("/", "\\", "\x00")):
+        raise HTTPException(404, "열 수 있는 PDF 파일이 없습니다.")
+    path = state.uploads_dir / filename
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "열 수 있는 PDF 파일이 없습니다.")
+    return FileResponse(
+        path, media_type="application/pdf", filename=filename, content_disposition_type="inline",
+        headers={"X-Content-Type-Options": "nosniff"},
     )
 
 

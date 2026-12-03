@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import aclosing
+from dataclasses import replace
 import json
 import logging
 from uuid import UUID, uuid4
@@ -46,13 +47,31 @@ async def create_conversation(request: Request, user: User):
 # 대화의 메시지와 출처를 시간순으로 반환합니다.
 @router.get("/conversations/{conversation_id}")
 async def conversation(conversation_id: UUID, request: Request, user: User):
-    db = request.app.state.db
+    state = request.app.state
+    db = state.db
     chat = await owned_conversation(db, conversation_id, user["id"])
     messages = await db.fetch(
         "SELECT id, role, content, sources, interrupted FROM messages WHERE conversation_id=$1 ORDER BY id",
         conversation_id,
     )
-    return {**chat, "messages": [{**message, "sources": json.loads(message["sources"])} for message in messages]}
+    messages = [{**message, "sources": json.loads(message["sources"])} for message in messages]
+    # UUID가 없던 기존 출처에는 현재 검색 가능한 PDF의 정확한 파일명으로 링크를 연결합니다.
+    legacy_sources = [
+        source for message in messages if isinstance(message["sources"], list)
+        for source in message["sources"]
+        if isinstance(source, dict) and "document_id" not in source and isinstance(source.get("title"), str)
+    ]
+    if legacy_sources:
+        documents = await db.fetch(
+            """SELECT id, filename FROM pdf_documents
+               WHERE collection=$1 AND status='ready' AND filename=ANY($2::text[])""",
+            state.settings.weaviate_collection, list({source["title"] for source in legacy_sources}),
+        )
+        by_filename = {document["filename"]: document["id"] for document in documents}
+        for source in legacy_sources:
+            if source["title"] in by_filename:
+                source["document_id"] = by_filename[source["title"]]
+    return {**chat, "messages": messages}
 
 
 # 질문을 접수하고 규정 기반 답변을 SSE로 반환합니다.
@@ -100,8 +119,11 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                     )
                     ready = {row["id"] for row in rows if row["status"] == "ready"}
                     hidden = {row["filename"] for row in rows if row["legacy"] and row["status"] != "ready"}
+                    legacy_ids = {row["filename"]: row["id"] for row in rows if row["legacy"] and row["id"] in ready}
                     return [
-                        chunk for chunk in chunks
+                        replace(chunk, document_id=legacy_ids[chunk.pdf_filename])
+                        if not chunk.document_id and chunk.pdf_filename in legacy_ids else chunk
+                        for chunk in chunks
                         if (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename not in hidden)
                     ]
 
