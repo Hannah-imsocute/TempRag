@@ -3,6 +3,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from app.schemas import RetrievedChunk
+from app.services.query_analysis import Document
 from weaviate import WeaviateAsyncClient
 from weaviate.classes.config import DataType, Property
 from weaviate.classes.data import DataObject
@@ -110,10 +111,34 @@ class WeaviateService:
             if result.matches == result.successful:
                 return
 
-    # 질문 벡터와 가까운 청크를 공통 형식으로 반환합니다.
-    async def search(self, vector: list[float], limit: int) -> list[RetrievedChunk]:
+    # 레거시 청크는 원본 파일명이 정확히 일치하는 경우에만 연결합니다.
+    async def legacy_chunk_ids(self, documents: list[Document]) -> dict[str, list[UUID]]:
+        ids: dict[str, list[UUID]] = {document.filename: [] for document in documents if document.legacy}
+        if not ids:
+            return ids
+        collection = self.client.collections.use(self.collection)
+        async for obj in collection.iterator(return_properties=["pdfFileName", "pdfDocumentId"]):
+            filename = obj.properties.get("pdfFileName")
+            if filename in ids and not obj.properties.get("pdfDocumentId"):
+                ids[filename].append(obj.uuid)
+        return ids
+
+    # 허용된 문서의 청크로 벡터 검색 범위를 제한합니다.
+    async def search(
+        self, vector: list[float], limit: int, documents: list[Document], legacy_ids: dict[str, list[UUID]],
+    ) -> list[RetrievedChunk]:
+        document_ids = [doc.id for doc in documents]
+        chunk_ids = [chunk_id for doc in documents if doc.legacy for chunk_id in legacy_ids.get(doc.filename, [])]
+        filters = []
+        if document_ids:
+            filters.append(Filter.by_property("pdfDocumentId").contains_any(document_ids))
+        if chunk_ids:
+            filters.append(Filter.by_id().contains_any(chunk_ids))
+        if not filters:
+            return []
         collection = self.client.collections.use(self.collection)
         response = await collection.query.near_vector(
+            filters=Filter.any_of(filters),
             near_vector=vector,
             limit=limit,
             return_metadata=MetadataQuery(distance=True),

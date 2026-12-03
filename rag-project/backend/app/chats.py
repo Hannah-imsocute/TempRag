@@ -12,9 +12,13 @@ from app.auth import User
 from app.database import operation
 from app.schemas import ChatRequest
 from app.sse import encode_sse
+from app.schemas import RetrievedChunk
+from app.services.query_analysis import Document
 
 router = APIRouter(prefix="/api/chat")
 logger = logging.getLogger(__name__)
+HISTORY_LIMIT = 10
+HISTORY_MESSAGE_CHARS = 700
 
 
 # 로그인 사용자가 소유한 대화만 조회합니다.
@@ -73,12 +77,17 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                     yield encode_sse("error", {"message": "이 대화에서 답변을 생성 중입니다."})
                     return
                 previous = await connection.fetch(
-                    """SELECT role, left(content, 1000) AS content FROM messages
-                       WHERE conversation_id=$1 AND NOT interrupted ORDER BY id DESC LIMIT 8""", chat_id,
+                    """SELECT role, left(content, $2) AS content, sources FROM messages
+                       WHERE conversation_id=$1 AND NOT interrupted ORDER BY id DESC LIMIT $3""",
+                    chat_id, HISTORY_MESSAGE_CHARS, HISTORY_LIMIT,
                 )
-                history = [dict(message) for message in reversed(previous)]
-                while history and history[0]["role"] != "user":
-                    history.pop(0)
+                history = [
+                    {"role": message["role"], "content": message["content"]} for message in reversed(previous)
+                ]
+                source_history = [
+                    sources for message in reversed(previous) if message["role"] == "assistant"
+                    and isinstance(sources := json.loads(message["sources"]), list)
+                ]
                 async with connection.transaction():
                     first = await connection.fetchval("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=$1)", chat_id)
                     await connection.execute(
@@ -89,8 +98,17 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                         chat_id, first, question[:60],
                     )
 
-                # 자료 상태를 확인해 검색 근거로 사용할 청크를 선별합니다.
-                async def visible_chunks(chunks):
+                # 기존 공개 검색 정책에 따라 현재 컬렉션의 준비된 자료만 사용합니다.
+                async def searchable_documents() -> list[Document]:
+                    rows = await connection.fetch(
+                        """SELECT id, filename, legacy FROM pdf_documents
+                           WHERE collection=$1 AND status='ready' ORDER BY filename, id""",
+                        state.settings.weaviate_collection,
+                    )
+                    return [Document(row["id"], row["filename"], row["legacy"]) for row in rows]
+
+                # 검색 중 삭제가 시작되는 경우에도 근거에서 제외합니다.
+                async def visible_chunks(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
                     ids = [chunk.document_id for chunk in chunks if chunk.document_id]
                     names = [chunk.pdf_filename for chunk in chunks if chunk.pdf_filename and not chunk.document_id]
                     rows = await connection.fetch(
@@ -99,17 +117,19 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                         state.settings.weaviate_collection, ids, names,
                     )
                     ready = {row["id"] for row in rows if row["status"] == "ready"}
-                    hidden = {row["filename"] for row in rows if row["legacy"] and row["status"] != "ready"}
+                    legacy_ready = {row["filename"] for row in rows if row["legacy"] and row["status"] == "ready"}
                     return [
                         chunk for chunk in chunks
-                        if (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename not in hidden)
+                        if (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename in legacy_ready)
                     ]
 
                 fragments = []
                 sources = []
                 saved = False
                 try:
-                    async with aclosing(state.rag.stream(question, history, visible_chunks)) as responses:
+                    async with aclosing(state.rag.stream(
+                        question, history, source_history, searchable_documents, visible_chunks,
+                    )) as responses:
                         async for event, data in responses:
                             if event == "sources":
                                 sources = data["items"]
@@ -131,8 +151,8 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                             )
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("RAG 스트리밍 처리 실패")
+        except Exception as error:
+            logger.error("RAG 스트리밍 처리 실패 (%s)", type(error).__name__)
             yield encode_sse("error", {"message": "답변 생성에 실패했습니다. 서버 상태를 확인해 주세요."})
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
