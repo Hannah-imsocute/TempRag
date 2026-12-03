@@ -2,8 +2,7 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from app.schemas import RetrievedChunk
-from app.services.query_analysis import Document
+from app.schemas import Document, RetrievedChunk
 from weaviate import WeaviateAsyncClient
 from weaviate.classes.config import DataType, Property
 from weaviate.classes.data import DataObject
@@ -111,50 +110,34 @@ class WeaviateService:
             if result.matches == result.successful:
                 return
 
-    # 레거시 청크는 원본 파일명이 정확히 일치하는 경우에만 연결합니다.
-    async def legacy_chunk_ids(self, documents: list[Document]) -> dict[str, list[UUID]]:
-        ids: dict[str, list[UUID]] = {document.filename: [] for document in documents if document.legacy}
-        if not ids:
-            return ids
-        collection = self.client.collections.use(self.collection)
-        async for obj in collection.iterator(return_properties=["pdfFileName", "pdfDocumentId"]):
-            filename = obj.properties.get("pdfFileName")
-            if filename in ids and not obj.properties.get("pdfDocumentId"):
-                ids[filename].append(obj.uuid)
-        return ids
-
-    # 허용된 문서의 청크로 벡터 검색 범위를 제한합니다.
+    # UUID 및 파일명 역색인으로 후보를 한정한 뒤 레거시 파일명은 다시 정확히 대조합니다.
     async def search(
-        self, vector: list[float], limit: int, documents: list[Document], legacy_ids: dict[str, list[UUID]],
+        self, vector: list[float], limit: int, documents: list[Document], max_distance: float,
     ) -> list[RetrievedChunk]:
-        document_ids = [doc.id for doc in documents]
-        chunk_ids = [chunk_id for doc in documents if doc.legacy for chunk_id in legacy_ids.get(doc.filename, [])]
-        filters = []
-        if document_ids:
-            filters.append(Filter.by_property("pdfDocumentId").contains_any(document_ids))
-        if chunk_ids:
-            filters.append(Filter.by_id().contains_any(chunk_ids))
-        if not filters:
+        if not documents:
             return []
+        by_id = {str(doc.id): doc for doc in documents}
+        by_name = {doc.filename: doc for doc in documents if doc.legacy}
+        filters = [Filter.by_property("pdfDocumentId").contains_any([doc.id for doc in documents])]
+        filters.extend(Filter.by_property("pdfFileName").equal(name) for name in by_name)
         collection = self.client.collections.use(self.collection)
         response = await collection.query.near_vector(
             filters=Filter.any_of(filters),
-            near_vector=vector,
+            near_vector=vector, distance=max_distance,
             limit=limit,
             return_metadata=MetadataQuery(distance=True),
         )
         found: list[RetrievedChunk] = []
         for obj in response.objects:
             props = obj.properties or {}
+            raw_id = props.get("pdfDocumentId")
+            doc = by_id.get(str(raw_id)) if raw_id else by_name.get(props.get("pdfFileName"))
+            if doc is None:
+                continue
             text = extract_text(props, self.text_property)
             if not text:
                 continue
             metadata = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
-            title = (
-                first_nonempty(props, "pdfFileName", "file_name", "filename", "document_name", "source", "title")
-                or first_nonempty(metadata, "file_name", "filename", "document_name", "source", "title")
-                or "학교 규정 문서"
-            )
             page = first_nonempty(props, "pdfPageNumber", "page_label", "page", "page_number") or first_nonempty(
                 metadata, "page_label", "page", "page_number"
             )
@@ -162,10 +145,10 @@ class WeaviateService:
             found.append(
                 RetrievedChunk(
                     text=text,
-                    title=str(title),
+                    title=doc.filename,
                     page=str(page) if page is not None else None,
-                    distance=round(float(distance), 4) if distance is not None else None,
-                    document_id=UUID(str(props["pdfDocumentId"])) if props.get("pdfDocumentId") else None,
+                    distance=float(distance) if distance is not None else None,
+                    document_id=doc.id,
                     pdf_filename=props.get("pdfFileName"),
                 )
             )

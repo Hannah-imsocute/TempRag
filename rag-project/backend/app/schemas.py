@@ -17,3 +17,10 @@ class RetrievedChunk:
     distance: float | None
     document_id: UUID | None = None
     pdf_filename: str | None = None
+
+
+@dataclass(frozen=True)
+class Document:
+    id: UUID
+    filename: str
+    legacy: bool

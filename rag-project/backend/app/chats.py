@@ -9,11 +9,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.auth import User
+from app.conversation_state import load_state, recent_answers, save_state
 from app.database import operation
-from app.schemas import ChatRequest
+from app.schemas import ChatRequest, Document, RetrievedChunk
 from app.sse import encode_sse
-from app.schemas import RetrievedChunk
-from app.services.query_analysis import Document
+from app.services.query_analysis import plan_turn, restore_state, rewrite_turn
 
 router = APIRouter(prefix="/api/chat")
 logger = logging.getLogger(__name__)
@@ -76,18 +76,23 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                 if connection is None:
                     yield encode_sse("error", {"message": "이 대화에서 답변을 생성 중입니다."})
                     return
-                previous = await connection.fetch(
-                    """SELECT role, left(content, $2) AS content, sources FROM messages
-                       WHERE conversation_id=$1 AND NOT interrupted ORDER BY id DESC LIMIT $3""",
+                previous = list(reversed(await connection.fetch(
+                    """SELECT role, left(content, $2) AS content, sources, interrupted FROM messages
+                       WHERE conversation_id=$1 ORDER BY id DESC LIMIT $3""",
                     chat_id, HISTORY_MESSAGE_CHARS, HISTORY_LIMIT,
+                )))
+                rows = await connection.fetch(
+                    """SELECT id, filename, legacy FROM pdf_documents
+                       WHERE collection=$1 AND status='ready' ORDER BY filename, id""", state.settings.weaviate_collection,
                 )
-                history = [
-                    {"role": message["role"], "content": message["content"]} for message in reversed(previous)
-                ]
-                source_history = [
-                    sources for message in reversed(previous) if message["role"] == "assistant"
-                    and isinstance(sources := json.loads(message["sources"]), list)
-                ]
+                documents = [Document(row["id"], row["filename"], row["legacy"]) for row in rows]
+                answers = recent_answers(previous, documents)
+                prior = await load_state(connection, chat_id)
+                if prior is None:
+                    prior = restore_state(previous, documents)
+
+                turn = plan_turn(question, prior, documents, answers)
+                track_state = turn.mode not in {"greeting", "refine"}
                 async with connection.transaction():
                     first = await connection.fetchval("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=$1)", chat_id)
                     await connection.execute(
@@ -97,38 +102,44 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                         "UPDATE conversations SET updated_at=now(), title=CASE WHEN $2 THEN $3 ELSE title END WHERE id=$1",
                         chat_id, first, question[:60],
                     )
+                    if track_state:
+                        # 예외, 연결 종료, 프로세스 중단이 일어나도 과거 문서를 현재 근거로 복원하지 않습니다.
+                        await save_state(connection, chat_id, turn.state("incomplete"))
 
-                # 기존 공개 검색 정책에 따라 현재 컬렉션의 준비된 자료만 사용합니다.
-                async def searchable_documents() -> list[Document]:
-                    rows = await connection.fetch(
-                        """SELECT id, filename, legacy FROM pdf_documents
-                           WHERE collection=$1 AND status='ready' ORDER BY filename, id""",
-                        state.settings.weaviate_collection,
-                    )
-                    return [Document(row["id"], row["filename"], row["legacy"]) for row in rows]
-
-                # 검색 중 삭제가 시작되는 경우에도 근거에서 제외합니다.
                 async def visible_chunks(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
-                    ids = [chunk.document_id for chunk in chunks if chunk.document_id]
-                    names = [chunk.pdf_filename for chunk in chunks if chunk.pdf_filename and not chunk.document_id]
+                    if not chunks:
+                        return []
                     rows = await connection.fetch(
-                        """SELECT id, filename, status, legacy FROM pdf_documents
-                           WHERE collection=$1 AND (id=ANY($2::uuid[]) OR (legacy AND filename=ANY($3::text[])))""",
-                        state.settings.weaviate_collection, ids, names,
+                        """SELECT id FROM pdf_documents
+                           WHERE collection=$1 AND status='ready' AND id=ANY($2::uuid[])""",
+                        state.settings.weaviate_collection, [c.document_id for c in chunks],
                     )
-                    ready = {row["id"] for row in rows if row["status"] == "ready"}
-                    legacy_ready = {row["filename"] for row in rows if row["legacy"] and row["status"] == "ready"}
-                    return [
-                        chunk for chunk in chunks
-                        if (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename in legacy_ready)
-                    ]
+                    ready = {r["id"] for r in rows}
+                    return [c for c in chunks if c.document_id in ready]
+
+                history = []
+                if turn.follow_up or turn.mode == "refine":
+                    usable = [answer for answer in answers if answer.document_ids]
+                    if turn.mode == "refine":
+                        usable = [
+                            answer for answer in usable[-1:]
+                            if prior.status == "answered" and answer.document_ids == prior.last_referenced_document_ids
+                        ]
+                    for answer in usable:
+                        history.extend([
+                            {"role": "user", "content": answer.question},
+                            {"role": "assistant", "content": answer.answer},
+                        ])
+                if turn.rewrite and documents:
+                    yield encode_sse("status", {"message": "후속 질문의 검색어를 구성하고 있습니다..."})
+                    turn = await rewrite_turn(turn, prior, state.rag.ollama)
 
                 fragments = []
                 sources = []
                 saved = False
                 try:
                     async with aclosing(state.rag.stream(
-                        question, history, source_history, searchable_documents, visible_chunks,
+                        turn, history, documents, visible_chunks,
                     )) as responses:
                         async for event, data in responses:
                             if event == "sources":
@@ -136,11 +147,20 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                             elif event == "delta":
                                 fragments.append(data["text"])
                             elif event == "done":
-                                await connection.execute(
-                                    """INSERT INTO messages (conversation_id, role, content, sources)
-                                       VALUES ($1, 'assistant', $2, $3)""", chat_id, "".join(fragments), json.dumps(sources),
-                                )
-                                saved = True
+                                with CancelScope(shield=True):
+                                    async with connection.transaction():
+                                        await connection.execute(
+                                            """INSERT INTO messages (conversation_id, role, content, sources)
+                                               VALUES ($1, 'assistant', $2, $3)""",
+                                            chat_id, "".join(fragments), json.dumps(sources),
+                                        )
+                                        if track_state:
+                                            cited = tuple(dict.fromkeys(UUID(s["document_id"]) for s in sources))
+                                            status = "answered" if cited else "no_evidence"
+                                            if turn.mode == "clarify":
+                                                status = "clarify"
+                                            await save_state(connection, chat_id, turn.state(status, cited))
+                                    saved = True
                             yield encode_sse(event, data)
                 finally:
                     if fragments and not saved:

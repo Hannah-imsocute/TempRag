@@ -27,11 +27,14 @@ class Settings:
     weaviate_collection: str = field(default_factory=lambda: env("WEAVIATE_COLLECTION", "Test"))
     weaviate_text_property: str = field(default_factory=lambda: env("WEAVIATE_TEXT_PROPERTY", "text"))
     search_top_k: int = field(default_factory=lambda: int(env("SEARCH_TOP_K", "4")))
+    search_max_distance: float = field(default_factory=lambda: float(env("SEARCH_MAX_DISTANCE", "0.55")))
     max_context_chars: int = field(default_factory=lambda: int(env("MAX_CONTEXT_CHARS", "10000")))
 
     # 검색 개수와 문맥 길이 설정을 검증합니다.
     def __post_init__(self):
         if self.search_top_k < 1 or self.search_top_k > 20:
             raise ValueError("SEARCH_TOP_K는 1~20이어야 합니다.")
+        if not 0 < self.search_max_distance <= 2:
+            raise ValueError("SEARCH_MAX_DISTANCE는 0보다 크고 2 이하여야 합니다.")
         if self.max_context_chars < 500:
             raise ValueError("MAX_CONTEXT_CHARS는 500 이상이어야 합니다.")
