@@ -36,5 +36,5 @@ Docker Compose는 기존 PostgreSQL, Weaviate, Ollama 컨테이너를 사용해 
 | 경로 | 역할 |
 | --- | --- |
 | [frontend/](rag-project/frontend/) | React 로그인, 채팅, 자료 관리 화면 및 SSE 처리 |
-| [backend/app/](rag-project/backend/app/) | FastAPI 인증, 대화 저장, PDF 색인 및 RAG 처리 |
+| [backend/app/](rag-project/backend/app/) | FastAPI 인증·대화 저장, LangChain PDF 분할·Ollama 임베딩·답변 스트리밍 |
 | [compose.yaml](rag-project/compose.yaml) | 기존 서비스에 연결되는 앱 컨테이너 설정 |

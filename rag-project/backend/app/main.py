@@ -5,12 +5,10 @@ import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-import httpx
 
-from app.config import Settings
 from app import auth, chats, documents
+from app.config import Settings
 from app.database import initialize
-from app.services.ollama_service import OllamaService
 from app.services.rag_service import RagService
 
 settings = Settings()
@@ -28,10 +26,7 @@ async def lifespan(app: FastAPI):
     async with asyncpg.create_pool(
         host=settings.postgres_host, port=settings.postgres_port, user=settings.postgres_user,
         password=settings.postgres_password, database=settings.postgres_db, min_size=1, max_size=20, command_timeout=15,
-    ) as pool, httpx.AsyncClient(
-        base_url=settings.ollama_base_url.rstrip("/"),
-        timeout=httpx.Timeout(240.0, connect=10.0),
-    ) as ollama_http:
+    ) as pool:
         await initialize(pool)
         await auth.bootstrap_admin(pool, settings)
         app.state.db = pool
@@ -64,11 +59,7 @@ async def lifespan(app: FastAPI):
             )
             await vector_store.ensure_pdf_properties()
             await documents.import_existing_files(pool, uploads_dir, settings.weaviate_collection)
-            app.state.rag = RagService(
-                ollama=OllamaService(ollama_http, settings.embedding_model, settings.llm_model),
-                weaviate=vector_store,
-                settings=settings,
-            )
+            app.state.rag = RagService(vector_store, settings)
             yield
         finally:
             await weaviate_client.close()

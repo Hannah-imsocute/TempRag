@@ -14,8 +14,7 @@ from pypdf.errors import PyPdfError
 
 from app.auth import Admin, User
 from app.database import operation
-from app.services.ollama_service import EmbeddingError
-from app.services.rag_service import read_pdf_chunks
+from app.services.rag_service import EmbeddingError, read_pdf_chunks
 
 router = APIRouter(prefix="/api/pdfs")
 logger = logging.getLogger(__name__)
