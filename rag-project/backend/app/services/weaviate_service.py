@@ -13,7 +13,7 @@ from weaviate.exceptions import UnexpectedStatusCodeError
 
 logger = logging.getLogger(__name__)
 WRITE_BATCH_SIZE = 64
-HYBRID_ALPHA = 0.6
+HYBRID_ALPHA = 0.7
 
 
 # 지정한 키 순서에서 첫 번째 비어 있지 않은 값을 찾습니다.
