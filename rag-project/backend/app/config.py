@@ -26,7 +26,7 @@ class Settings:
     weaviate_grpc_port: int = field(default_factory=lambda: int(env("WEAVIATE_GRPC_PORT", "50051")))
     weaviate_collection: str = field(default_factory=lambda: env("WEAVIATE_COLLECTION", "Test"))
     weaviate_text_property: str = field(default_factory=lambda: env("WEAVIATE_TEXT_PROPERTY", "text"))
-    search_top_k: int = field(default_factory=lambda: int(env("SEARCH_TOP_K", "4")))
+    search_top_k: int = field(default_factory=lambda: int(env("SEARCH_TOP_K", "10")))
     max_context_chars: int = field(default_factory=lambda: int(env("MAX_CONTEXT_CHARS", "10000")))
 
     # 검색 개수와 문맥 길이 설정을 검증합니다.
