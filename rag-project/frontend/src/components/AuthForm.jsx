@@ -28,7 +28,7 @@ export default function AuthForm({ onLogin, sessionError }) {
       <form className="auth-card" onSubmit={submit}>
         <div className="auth-header">
           <span className="brand-mark auth-mark"><BookOpenText size={26} aria-hidden="true" /></span>
-          <h1>학교 규정 GPT</h1>
+          <h1>학교 규정 챗봇</h1>
           <h2>{register ? '회원가입' : '로그인'}</h2>
         </div>
         <label>아이디

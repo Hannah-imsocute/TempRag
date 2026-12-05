@@ -65,7 +65,7 @@ async def lifespan(app: FastAPI):
             await weaviate_client.close()
 
 
-app = FastAPI(title="학교 규정 RAG 챗봇", lifespan=lifespan)
+app = FastAPI(title="학교 규정 챗봇", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(chats.router)
 app.include_router(documents.router)

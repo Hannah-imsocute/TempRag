@@ -8,7 +8,7 @@ export default function Sidebar({ open, onClose, onNewChat, onSelect, conversati
       <aside id="workspace-sidebar" aria-label="작업공간 사이드바" className={`sidebar ${open ? 'sidebar-open' : 'sidebar-closed'}`}
         onKeyDown={(event) => { if (event.key === 'Escape') onClose(); }}>
         <div className="sidebar-header">
-          <span className="sidebar-brand"><span className="brand-mark"><BookOpenText size={19} /></span>학교 규정 GPT</span>
+          <span className="sidebar-brand"><span className="brand-mark"><BookOpenText size={19} /></span>학교 규정 챗봇</span>
           <button className="icon-button" onClick={onClose} aria-controls="workspace-sidebar" aria-expanded={true} aria-label="사이드바 접기" title="사이드바 접기"><PanelLeftClose size={18} /></button>
         </div>
         <div className="sidebar-actions">
