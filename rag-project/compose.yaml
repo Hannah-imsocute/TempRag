@@ -19,12 +19,12 @@ services:
       NO_PROXY: "localhost,127.0.0.1,ollama,weaviate,postgre"
       no_proxy: "localhost,127.0.0.1,ollama,weaviate,postgre"
       LLM_MODEL: "${LLM_MODEL:-exaone3.5:7.8b}"
-      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-qwen3-embedding:8b}"
+      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-snowflake-arctic-embed2}"
       WEAVIATE_HTTP_HOST: weaviate
       WEAVIATE_HTTP_PORT: "8080"
       WEAVIATE_GRPC_HOST: weaviate
       WEAVIATE_GRPC_PORT: "50051"
-      WEAVIATE_COLLECTION: "${WEAVIATE_COLLECTION:-Test}"
+      WEAVIATE_COLLECTION: "${WEAVIATE_COLLECTION:-SnowflakeArcticEmbed2}"
     volumes:
       - ./uploads:/app/uploads
     networks:

@@ -18,7 +18,7 @@
 cd rag-project
 docker network inspect db-connect
 docker exec ollama ollama list
-docker exec ollama ollama pull qwen3-embedding:8b
+docker exec ollama ollama pull snowflake-arctic-embed2
 docker exec ollama ollama pull exaone3.5:7.8b
 ```
 
@@ -32,11 +32,13 @@ docker exec ollama ollama pull exaone3.5:7.8b
 | `ADMIN_PASSWORD` | 웹 관리자 계정을 처음 만들 때 쓰는 별도의 8자 이상 비밀번호. |
 | `ADMIN_USERNAME` | 웹 관리자 아이디. 기본값 `admin`. |
 | `COOKIE_SECURE` | 공개 HTTPS 환경에서 `true`. 기본값 `false`. |
-| `EMBEDDING_MODEL` | PDF와 질문의 임베딩에 사용하는 모델. 기본값 `qwen3-embedding:8b`. |
+| `EMBEDDING_MODEL` | PDF와 질문의 임베딩에 사용하는 모델. 기본값 `snowflake-arctic-embed2`. |
 | `LLM_MODEL` | 답변 생성 모델. 기본값 `exaone3.5:7.8b`. |
-| `WEAVIATE_COLLECTION` | 검색에 사용할 컬렉션. 기본값 `Test`. |
+| `WEAVIATE_COLLECTION` | 검색에 사용할 컬렉션. 기본값 `SnowflakeArcticEmbed2`. |
 
 웹 관리자 계정이 생성되면 환경에서 `ADMIN_PASSWORD`를 제거할 수 있습니다. 기존 웹 관리자 비밀번호는 앱을 재시작해도 유지됩니다. 검색에는 같은 임베딩 모델로 색인한 컬렉션을 사용합니다.
+
+기존 모델로 색인한 PDF를 새 모델에서도 검색하려면 새 컬렉션에 다시 색인해야 합니다. 같은 이름으로 다시 업로드할 때는 PDF 원본을 먼저 백업하고 **자료 관리**에서 기존 등록을 삭제한 뒤 다시 업로드합니다. 기존 `.env`에 임베딩 모델이나 컬렉션을 명시했다면 새 설정에 맞춰 두 값을 함께 갱신합니다.
 
 ### 3. 앱 기동
 
