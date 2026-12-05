@@ -28,6 +28,7 @@ class Settings:
     weaviate_text_property: str = field(default_factory=lambda: env("WEAVIATE_TEXT_PROPERTY", "text"))
     search_top_k: int = field(default_factory=lambda: int(env("SEARCH_TOP_K", "10")))
     max_context_chars: int = field(default_factory=lambda: int(env("MAX_CONTEXT_CHARS", "10000")))
+    llm_num_ctx: int = field(default_factory=lambda: int(env("LLM_NUM_CTX", "12288")))
 
     # 검색 개수와 문맥 길이 설정을 검증합니다.
     def __post_init__(self):
@@ -35,3 +36,5 @@ class Settings:
             raise ValueError("SEARCH_TOP_K는 1~20이어야 합니다.")
         if self.max_context_chars < 500:
             raise ValueError("MAX_CONTEXT_CHARS는 500 이상이어야 합니다.")
+        if self.llm_num_ctx < 2048:
+            raise ValueError("LLM_NUM_CTX는 2048 이상이어야 합니다.")

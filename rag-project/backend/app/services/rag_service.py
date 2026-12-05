@@ -263,6 +263,7 @@ class RagService:
             client_kwargs={"timeout": timeout},
             reasoning=False,
             temperature=0.0,
+            num_ctx=settings.llm_num_ctx,
             num_predict=160,
         )
         chat_model = ChatOllama(
@@ -271,6 +272,7 @@ class RagService:
             client_kwargs={"timeout": timeout},
             reasoning=False,
             temperature=0.2,
+            num_ctx=settings.llm_num_ctx,
         )
         self.expand_chain = QUERY_EXPANSION_PROMPT | expand_model | StrOutputParser()
         self.answer_chain = ANSWER_PROMPT | chat_model | StrOutputParser()
