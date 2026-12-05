@@ -2,6 +2,7 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
+from app.categories import DEFAULT_CATEGORY
 from app.schemas import RetrievedChunk
 from weaviate import WeaviateAsyncClient
 from weaviate.classes.config import DataType, Property
@@ -53,6 +54,7 @@ class WeaviateService:
             ("pdfFileName", DataType.TEXT),
             ("pdfPageNumber", DataType.INT),
             ("pdfDocumentId", DataType.UUID),
+            ("pdfCategory", DataType.TEXT),
         ):
             if name not in existing:
                 try:
@@ -64,7 +66,10 @@ class WeaviateService:
                         raise
 
     # PDF 청크와 임베딩을 Weaviate에 저장합니다.
-    async def store_pdf(self, document_id: UUID, name: str, chunks: list[tuple[int, str, list[float]]]) -> None:
+    async def store_pdf(
+        self, document_id: UUID, name: str, chunks: list[tuple[int, str, list[float]]],
+        category: str = DEFAULT_CATEGORY,
+    ) -> None:
         collection = self.client.collections.use(self.collection)
         for start in range(0, len(chunks), WRITE_BATCH_SIZE):
             objects = [
@@ -73,6 +78,7 @@ class WeaviateService:
                     properties={
                         self.text_property: text, "pdfFileName": name,
                         "pdfPageNumber": page, "pdfDocumentId": document_id,
+                        "pdfCategory": category,
                     },
                     vector=vector,
                 )
@@ -81,6 +87,34 @@ class WeaviateService:
             result = await collection.data.insert_many(objects)
             if result.has_errors:
                 raise RuntimeError(f"Weaviate PDF insert failed for {len(result.errors)} chunks")
+
+    # 기존 문서 청크의 카테고리 속성을 갱신합니다.
+    async def update_pdf_category(
+        self, document_id: UUID, name: str, collection_name: str, legacy: bool, category: str,
+    ) -> None:
+        if not await self.client.collections.exists(collection_name):
+            return
+        collection = self.client.collections.use(collection_name)
+        properties = {prop.name for prop in (await collection.config.get()).properties}
+        if "pdfCategory" not in properties:
+            return
+        ids: list[UUID] = []
+        if not legacy:
+            response = await collection.query.fetch_objects(
+                filters=Filter.by_property("pdfDocumentId").equal(document_id),
+                limit=10000,
+                return_properties=[],
+            )
+            ids = [obj.uuid for obj in response.objects]
+        elif "pdfFileName" in properties:
+            ids = [
+                obj.uuid async for obj in collection.iterator(
+                    return_properties=list(properties & {"pdfFileName", "pdfDocumentId"})
+                )
+                if obj.properties.get("pdfFileName") == name and not obj.properties.get("pdfDocumentId")
+            ]
+        for obj_id in ids:
+            await collection.data.update(uuid=obj_id, properties={"pdfCategory": category})
 
     # 문서 ID 또는 기존 파일명에 해당하는 청크를 제거합니다.
     async def delete_pdf(self, document_id: UUID, name: str, collection_name: str, legacy: bool) -> None:
@@ -134,6 +168,7 @@ class WeaviateService:
                 metadata, "page_label", "page", "page_number"
             )
             distance = obj.metadata.distance if obj.metadata else None
+            category = first_nonempty(props, "pdfCategory", "category") or first_nonempty(metadata, "category")
             found.append(
                 RetrievedChunk(
                     text=text,
@@ -142,6 +177,7 @@ class WeaviateService:
                     distance=round(float(distance), 4) if distance is not None else None,
                     document_id=UUID(str(props["pdfDocumentId"])) if props.get("pdfDocumentId") else None,
                     pdf_filename=props.get("pdfFileName"),
+                    category=str(category) if category is not None else None,
                 )
             )
         return found

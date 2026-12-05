@@ -11,6 +11,7 @@ from langchain_text_splitters import CharacterTextSplitter
 from ollama import ResponseError
 from pypdf import PdfReader
 
+from app.categories import DEFAULT_CATEGORY
 from app.config import Settings
 from app.schemas import RetrievedChunk
 from app.services.weaviate_service import WeaviateService
@@ -53,7 +54,8 @@ def build_context(chunks: list[RetrievedChunk], max_chars: int) -> str:
     sections = []
     remaining = max_chars
     for i, chunk in enumerate(chunks, start=1):
-        prefix = f"[{i}] 출처: {chunk.title}" + (f", 페이지: {chunk.page}" if chunk.page else "") + "\n"
+        category_tag = f"[{chunk.category}] " if chunk.category else ""
+        prefix = f"[{i}] 출처: {category_tag}{chunk.title}" + (f", 페이지: {chunk.page}" if chunk.page else "") + "\n"
         capacity = remaining - len(prefix) - 1
         if capacity <= 0:
             break
@@ -97,7 +99,10 @@ class RagService:
         return vectors
 
     # PDF 청크를 임베딩하고 Weaviate에 저장합니다.
-    async def index_pdf(self, document_id: UUID, name: str, chunks: list[tuple[int, str]]) -> None:
+    async def index_pdf(
+        self, document_id: UUID, name: str, chunks: list[tuple[int, str]],
+        category: str = DEFAULT_CATEGORY,
+    ) -> None:
         embedded = []
         for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
             batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
@@ -105,7 +110,7 @@ class RagService:
             embedded.extend(
                 (page, text, vector) for (page, text), vector in zip(batch, vectors, strict=True)
             )
-        await self.weaviate.store_pdf(document_id, name, embedded)
+        await self.weaviate.store_pdf(document_id, name, embedded, category=category)
 
     # 질문과 관련된 근거를 검색하고 답변 이벤트를 생성합니다.
     async def stream(
@@ -123,6 +128,7 @@ class RagService:
             {
                 "index": index, "title": chunk.title, "page": chunk.page, "distance": chunk.distance,
                 **({"document_id": str(chunk.document_id)} if chunk.document_id else {}),
+                **({"category": chunk.category} if chunk.category else {}),
             }
             for index, chunk in enumerate(chunks, start=1)
         ]

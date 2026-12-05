@@ -34,7 +34,8 @@ export default function MessageList({ messages, status }) {
                 <div className="sources-list">
                   <div className="sources-heading">참고한 학교 규정</div>
                   {message.sources.map((source) => {
-                    const label = `[${source.index}] ${source.title}${source.page ? ` · ${source.page}쪽` : ''}`;
+                    const categoryPrefix = source.category ? `[${source.category}] ` : '';
+                    const label = `[${source.index}] ${categoryPrefix}${source.title}${source.page ? ` · ${source.page}쪽` : ''}`;
                     return source.document_id ? (
                       <a className="source-chip pdf-link" href={pdfUrl(source.document_id, source.page)}
                         target="_blank" rel="noopener" title="PDF 새 탭에서 열기" key={source.index}>

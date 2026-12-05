@@ -36,9 +36,15 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation_id, id);
 
+CREATE TABLE IF NOT EXISTS pdf_categories (
+    name text PRIMARY KEY,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS pdf_documents (
     id uuid PRIMARY KEY,
     filename text NOT NULL UNIQUE,
+    category text NOT NULL DEFAULT '미분류',
     collection text NOT NULL,
     size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
     status text NOT NULL CHECK (status IN ('indexing', 'ready', 'deleting')),
@@ -47,6 +53,8 @@ CREATE TABLE IF NOT EXISTS pdf_documents (
     uploaded_by bigint REFERENCES users(id) ON DELETE SET NULL,
     chunk_count integer CHECK (chunk_count >= 0)
 );
+ALTER TABLE pdf_documents ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '미분류';
+CREATE INDEX IF NOT EXISTS pdf_documents_category ON pdf_documents(collection, category);
 """
 
 

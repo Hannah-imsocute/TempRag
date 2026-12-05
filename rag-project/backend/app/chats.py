@@ -126,19 +126,33 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                     ids = [chunk.document_id for chunk in chunks if chunk.document_id]
                     names = [chunk.pdf_filename for chunk in chunks if chunk.pdf_filename and not chunk.document_id]
                     rows = await connection.fetch(
-                        """SELECT id, filename, status, legacy FROM pdf_documents
+                        """SELECT id, filename, category, status, legacy FROM pdf_documents
                            WHERE collection=$1 AND (id=ANY($2::uuid[]) OR (legacy AND filename=ANY($3::text[])))""",
                         state.settings.weaviate_collection, ids, names,
                     )
                     ready = {row["id"] for row in rows if row["status"] == "ready"}
                     hidden = {row["filename"] for row in rows if row["legacy"] and row["status"] != "ready"}
                     legacy_ids = {row["filename"]: row["id"] for row in rows if row["legacy"] and row["id"] in ready}
-                    return [
-                        replace(chunk, document_id=legacy_ids[chunk.pdf_filename])
-                        if not chunk.document_id and chunk.pdf_filename in legacy_ids else chunk
-                        for chunk in chunks
-                        if (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename not in hidden)
-                    ]
+                    category_by_id = {row["id"]: row["category"] for row in rows if row["status"] == "ready"}
+                    category_by_name = {
+                        row["filename"]: row["category"] for row in rows if row["legacy"] and row["status"] == "ready"
+                    }
+                    result = []
+                    for chunk in chunks:
+                        if not (chunk.document_id in ready if chunk.document_id else chunk.pdf_filename not in hidden):
+                            continue
+                        doc_id = (
+                            legacy_ids[chunk.pdf_filename]
+                            if not chunk.document_id and chunk.pdf_filename in legacy_ids
+                            else chunk.document_id
+                        )
+                        chunk_category = (
+                            category_by_id.get(doc_id)
+                            or (category_by_name.get(chunk.pdf_filename) if chunk.pdf_filename else None)
+                            or chunk.category
+                        )
+                        result.append(replace(chunk, document_id=doc_id, category=chunk_category))
+                    return result
 
                 fragments = []
                 sources = []
