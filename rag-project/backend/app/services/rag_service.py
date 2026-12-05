@@ -17,7 +17,7 @@ from app.services.weaviate_service import WeaviateService
 
 EMBEDDING_BATCH_SIZE = 4
 PDF_SPLITTER = CharacterTextSplitter(
-    separator="", chunk_size=1000, chunk_overlap=150, strip_whitespace=False,
+    separator="", chunk_size=800, chunk_overlap=200, strip_whitespace=False,
 )
 ANSWER_PROMPT = ChatPromptTemplate.from_messages([
     (
