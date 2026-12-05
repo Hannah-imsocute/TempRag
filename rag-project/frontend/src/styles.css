@@ -111,7 +111,10 @@ button:disabled { cursor: default; opacity: .52; }
 .chat-history { display: flex; flex: 1; flex-direction: column; min-height: 90px; }
 .section-title { margin: 0 10px 8px; color: var(--muted); font-size: .77rem; font-weight: 700; }
 .history-list { display: grid; align-content: start; gap: 3px; overflow: auto; padding: 3px; scrollbar-width: thin; }
+.history-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .history-item { font-weight: 500; }
+.history-delete { width: 32px; }
+.history-delete:hover:not(:disabled) { color: var(--danger); }
 .history-item span, .profile-name strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-empty { margin: 8px 9px; color: var(--muted); font-size: .8rem; }
 

@@ -1,7 +1,7 @@
-import { BookOpenText, FolderOpen, LogOut, MessageSquare, PanelLeftClose, Plus } from 'lucide-react';
+import { BookOpenText, FolderOpen, LogOut, MessageSquare, PanelLeftClose, Plus, Trash2 } from 'lucide-react';
 
 // 대화 기록, 관리자 메뉴, 계정 작업을 표시합니다.
-export default function Sidebar({ open, onClose, onNewChat, onSelect, conversations, selectedId, user, onDocuments, view, onLogout }) {
+export default function Sidebar({ open, onClose, onNewChat, onSelect, onDelete, deleting, deleteDisabled, conversations, selectedId, user, onDocuments, view, onLogout }) {
   return (
     <>
       {open && <button className="mobile-backdrop" aria-label="메뉴 닫기" onClick={onClose} />}
@@ -12,7 +12,7 @@ export default function Sidebar({ open, onClose, onNewChat, onSelect, conversati
           <button className="icon-button" onClick={onClose} aria-controls="workspace-sidebar" aria-expanded={true} aria-label="사이드바 접기" title="사이드바 접기"><PanelLeftClose size={18} /></button>
         </div>
         <div className="sidebar-actions">
-          <button className="sidebar-action new-chat-button" onClick={onNewChat}><Plus size={18} /> 새 채팅</button>
+          <button className="sidebar-action new-chat-button" disabled={deleting} onClick={onNewChat}><Plus size={18} /> 새 채팅</button>
           {user.role === 'admin' && (
             <button className={`sidebar-action ${view === 'documents' ? 'selected' : ''}`} aria-current={view === 'documents' ? 'page' : undefined} onClick={onDocuments}>
               <FolderOpen size={17} /> 자료 관리
@@ -24,10 +24,17 @@ export default function Sidebar({ open, onClose, onNewChat, onSelect, conversati
           <div className="history-list">
             {!conversations.length && <p className="history-empty">저장된 대화가 없습니다.</p>}
             {conversations.map((chat) => (
-              <button key={chat.id} className={`sidebar-action history-item ${selectedId === chat.id && view === 'chat' ? 'selected' : ''}`}
-                aria-current={selectedId === chat.id && view === 'chat' ? 'page' : undefined} title={chat.title} onClick={() => onSelect(chat.id)}>
-                <MessageSquare size={15} /><span>{chat.title}</span>
-              </button>
+              <div className="history-row" key={chat.id}>
+                <button className={`sidebar-action history-item ${selectedId === chat.id && view === 'chat' ? 'selected' : ''}`}
+                  aria-current={selectedId === chat.id && view === 'chat' ? 'page' : undefined} title={chat.title}
+                  disabled={deleting} onClick={() => onSelect(chat.id)}>
+                  <MessageSquare size={15} /><span>{chat.title}</span>
+                </button>
+                <button className="icon-button history-delete" disabled={deleteDisabled} title="대화 삭제"
+                  aria-label={`${chat.title} 대화 삭제`} onClick={() => onDelete(chat.id)}>
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              </div>
             ))}
           </div>
         </nav>

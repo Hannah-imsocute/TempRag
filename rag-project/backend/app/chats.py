@@ -44,6 +44,18 @@ async def create_conversation(request: Request, user: User):
     )
 
 
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(conversation_id: UUID, request: Request, user: User):
+    db = request.app.state.db
+    await owned_conversation(db, conversation_id, user["id"])
+    async with operation(db, f"chat:{conversation_id}") as connection:
+        if connection is None:
+            raise HTTPException(409, "답변 생성이 끝난 뒤 대화를 삭제해 주세요.")
+        await connection.execute(
+            "DELETE FROM conversations WHERE id=$1 AND user_id=$2", conversation_id, user["id"]
+        )
+
+
 # 대화의 메시지와 출처를 시간순으로 반환합니다.
 @router.get("/conversations/{conversation_id}")
 async def conversation(conversation_id: UUID, request: Request, user: User):
@@ -91,6 +103,7 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                 if connection is None:
                     yield encode_sse("error", {"message": "이 대화에서 답변을 생성 중입니다."})
                     return
+                await owned_conversation(connection, chat_id, user["id"])
                 previous = await connection.fetch(
                     """SELECT role, left(content, 1000) AS content FROM messages
                        WHERE conversation_id=$1 AND NOT interrupted ORDER BY id DESC LIMIT 8""", chat_id,
@@ -153,6 +166,8 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                             )
         except asyncio.CancelledError:
             raise
+        except HTTPException as error:
+            yield encode_sse("error", {"message": error.detail})
         except Exception:
             logger.exception("RAG 스트리밍 처리 실패")
             yield encode_sse("error", {"message": "답변 생성에 실패했습니다. 서버 상태를 확인해 주세요."})

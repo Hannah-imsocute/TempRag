@@ -47,15 +47,20 @@ function Workspace({ user, onLogout }) {
   const [selectedId, setSelectedId] = useState(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const controllerRef = useRef(null);
   const selectionRef = useRef(null);
+  const historyRequestRef = useRef(0);
 
   // 현재 사용자의 대화 목록을 새로 불러옵니다.
   function refreshHistory(signal) {
-    return requestJson('/api/chat/conversations', { signal }).then(setConversations).catch((problem) => {
-      if (!signal?.aborted) setError(problem.message);
+    const requestId = ++historyRequestRef.current;
+    return requestJson('/api/chat/conversations', { signal }).then((history) => {
+      if (requestId === historyRequestRef.current) setConversations(history);
+    }).catch((problem) => {
+      if (!signal?.aborted && requestId === historyRequestRef.current) setError(problem.message);
     });
   }
 
@@ -121,6 +126,22 @@ function Workspace({ user, onLogout }) {
     }
   }
 
+  async function deleteConversation(id) {
+    if (!window.confirm('이 대화와 메시지를 삭제할까요?')) return;
+    setDeleting(true);
+    setError('');
+    try {
+      await requestJson(`/api/chat/conversations/${id}`, { method: 'DELETE' });
+      setConversations((history) => history.filter((chat) => chat.id !== id));
+      if (selectedId === id) resetChat();
+      refreshHistory();
+    } catch (problem) {
+      setError(problem.message);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   // 서버 세션을 종료하고 로그인 화면으로 이동합니다.
   async function logout() {
     try {
@@ -134,7 +155,7 @@ function Workspace({ user, onLogout }) {
   // 질문을 전송하고 수신한 답변과 출처를 표시합니다.
   async function sendQuestion(text) {
     const question = text.trim();
-    if (!question || controllerRef.current || loading) return;
+    if (!question || controllerRef.current || loading || deleting) return;
     const controller = new AbortController();
     const answerId = `answer-${Date.now()}`;
     controllerRef.current = controller;
@@ -196,6 +217,7 @@ function Workspace({ user, onLogout }) {
     <div className="app-shell">
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} onNewChat={newChat}
         onSelect={selectConversation} conversations={conversations} selectedId={selectedId} user={user}
+        onDelete={deleteConversation} deleting={deleting} deleteDisabled={deleting || loading || isStreaming}
         onDocuments={() => { setView('documents'); closeOnMobile(); }} view={view} onLogout={logout} />
       <main className="main-panel">
         <header className="topbar">
@@ -223,13 +245,13 @@ function Workspace({ user, onLogout }) {
             <div className="composer-region">
               <div className="composer-width">
                 <Composer value={draft} onChange={setDraft} onSubmit={sendQuestion} isStreaming={isStreaming}
-                  onStop={() => controllerRef.current?.abort()} />
+                  disabled={deleting} onStop={() => controllerRef.current?.abort()} />
                 {hasMessages ? (
                   <p className="disclaimer">중요한 학사 결정은 학교 공지와 담당 부서에서 확인하세요.</p>
                 ) : (
                   <div className="example-list" role="group" aria-label="예시 질문">
                     {EXAMPLES.map(({ question, icon: Icon }) => (
-                      <button type="button" className="example-button" disabled={isStreaming}
+                      <button type="button" className="example-button" disabled={isStreaming || deleting}
                         onClick={() => sendQuestion(question)} key={question}>
                         <span className="example-icon"><Icon size={19} strokeWidth={1.75} /></span>
                         <span>{question}</span>
