@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -7,10 +8,12 @@ from app.schemas import RetrievedChunk
 from weaviate import WeaviateAsyncClient
 from weaviate.classes.config import DataType, Property
 from weaviate.classes.data import DataObject
-from weaviate.classes.query import Filter, MetadataQuery
+from weaviate.classes.query import Filter, HybridFusion, MetadataQuery
 from weaviate.exceptions import UnexpectedStatusCodeError
 
+logger = logging.getLogger(__name__)
 WRITE_BATCH_SIZE = 64
+HYBRID_ALPHA = 0.6
 
 
 # 지정한 키 순서에서 첫 번째 비어 있지 않은 값을 찾습니다.
@@ -144,14 +147,32 @@ class WeaviateService:
             if result.matches == result.successful:
                 return
 
-    # 질문 벡터와 가까운 청크를 공통 형식으로 반환합니다.
-    async def search(self, vector: list[float], limit: int) -> list[RetrievedChunk]:
+    # 질문 벡터와 키워드(BM25)를 결합한 하이브리드 검색으로 관련 청크를 반환합니다.
+    async def search(
+        self, vector: list[float], limit: int,
+        query_text: str | None = None, alpha: float = HYBRID_ALPHA,
+    ) -> list[RetrievedChunk]:
         collection = self.client.collections.use(self.collection)
-        response = await collection.query.near_vector(
-            near_vector=vector,
-            limit=limit,
-            return_metadata=MetadataQuery(distance=True),
-        )
+        cleaned_query = " ".join((query_text or "").split())
+        response = None
+        if cleaned_query:
+            try:
+                response = await collection.query.hybrid(
+                    query=cleaned_query,
+                    vector=vector,
+                    alpha=alpha,
+                    fusion_type=HybridFusion.RELATIVE_SCORE,
+                    limit=limit,
+                    return_metadata=MetadataQuery(distance=True, score=True),
+                )
+            except Exception:
+                logger.warning("Weaviate 하이브리드 검색에 실패해 벡터 검색으로 대체합니다.", exc_info=True)
+        if response is None:
+            response = await collection.query.near_vector(
+                near_vector=vector,
+                limit=limit,
+                return_metadata=MetadataQuery(distance=True),
+            )
         found: list[RetrievedChunk] = []
         for obj in response.objects:
             props = obj.properties or {}

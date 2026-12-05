@@ -77,6 +77,7 @@ def _ensure_optional_dependencies() -> None:
         data_mod.DataObject = object
         query_mod = types.ModuleType("weaviate.classes.query")
         query_mod.Filter = object
+        query_mod.HybridFusion = types.SimpleNamespace(RELATIVE_SCORE="relative_score")
         query_mod.MetadataQuery = object
         exc_mod = types.ModuleType("weaviate.exceptions")
         exc_mod.UnexpectedStatusCodeError = type("UnexpectedStatusCodeError", (Exception,), {})
@@ -93,7 +94,24 @@ _ensure_optional_dependencies()
 from app.categories import DEFAULT_CATEGORY, PRESET_CATEGORIES, normalize_category  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.schemas import RetrievedChunk  # noqa: E402
-from app.services.rag_service import RagService, build_context  # noqa: E402
+from app.services.rag_service import (  # noqa: E402
+    RagService,
+    build_context,
+    fuse_ranked_chunks,
+    parse_expanded_queries,
+)
+
+
+class _FakeExpandChain:
+    def __init__(self, response: str | Exception):
+        self.response = response
+        self.calls: list[dict] = []
+
+    async def ainvoke(self, inputs: dict) -> str:
+        self.calls.append(inputs)
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
 
 
 class _FakeAnswerChain:
@@ -108,16 +126,27 @@ class _FakeAnswerChain:
 
 
 class _FakeEmbeddings:
+    def __init__(self):
+        self.batches: list[list[str]] = []
+
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.batches.append(list(texts))
         return [[0.1, 0.2, 0.3] for _ in texts]
 
 
 class _FakeWeaviate:
-    def __init__(self, chunks: list[RetrievedChunk]):
-        self.chunks = chunks
+    def __init__(self, by_keyword: dict[str, list[RetrievedChunk]], default_chunks: list[RetrievedChunk]):
+        self.by_keyword = by_keyword
+        self.default_chunks = default_chunks
+        self.search_calls: list[dict] = []
 
-    async def search(self, vector: list[float], limit: int) -> list[RetrievedChunk]:
-        return self.chunks[:limit]
+    async def search(self, vector: list[float], limit: int, query_text: str | None = None) -> list[RetrievedChunk]:
+        self.search_calls.append({"query_text": query_text, "limit": limit})
+        if query_text:
+            for keyword, chunks in self.by_keyword.items():
+                if keyword in query_text:
+                    return chunks[:limit]
+        return self.default_chunks[:limit]
 
 
 async def _identity_visible(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
@@ -146,31 +175,91 @@ class CategoryHelpersTests(unittest.TestCase):
         self.assertIn("[1] 출처: [교무처] 학칙.pdf, 페이지: 2", ctx)
 
 
-class CategoryStreamTests(unittest.IsolatedAsyncioTestCase):
-    def _make_service(self):
-        chunk = RetrievedChunk(
-            text="휴학 규정 본문입니다.",
-            title="학칙.pdf",
-            page="7",
-            distance=0.2,
-            document_id=uuid4(),
-            pdf_filename="학칙.pdf",
-            category="교무처",
+class MultiQueryAndRrfTests(unittest.TestCase):
+    def test_parse_expanded_queries_extracts_unique_lines_and_keeps_original(self):
+        raw = (
+            "1. 실험실습비 집행 기준 포함 항목 예시\n"
+            "2. **S/W 소프트웨어 플랫폼 임차 사용 경비 기자재구입비**\n"
+            "3. AI 서비스는 실험실습비에 포함되나요?\n"
+            "4. 추가 라인은 최대 개수 초과로 제외\n"
         )
+        queries = parse_expanded_queries(raw, "AI 서비스는 실험실습비에 포함되나요?", max_expanded=2)
+        self.assertEqual(
+            queries,
+            [
+                "AI 서비스는 실험실습비에 포함되나요?",
+                "실험실습비 집행 기준 포함 항목 예시",
+                "S/W 소프트웨어 플랫폼 임차 사용 경비 기자재구입비",
+            ],
+        )
+
+    def test_fuse_ranked_chunks_merges_and_deduplicates_multi_query_results(self):
+        doc_id = uuid4()
+        p22 = RetrievedChunk("실험실습비 내용", "지침.pdf", "22", 0.30, doc_id, "지침.pdf", "기획처")
+        p23 = RetrievedChunk("캡스톤디자인지원비 내용", "지침.pdf", "23", 0.35, doc_id, "지침.pdf", "기획처")
+        p29 = RetrievedChunk("기자재구입비 S/W 플랫폼 임차·사용", "지침.pdf", "29", 0.25, doc_id, "지침.pdf", "기획처")
+        p29_dup = RetrievedChunk("기자재구입비 S/W 플랫폼 임차·사용", "지침.pdf", "29", 0.40, doc_id, "지침.pdf", "기획처")
+
+        merged = fuse_ranked_chunks([[p22, p23], [p29, p29_dup, p22]], limit=3)
+        pages = [chunk.page for chunk in merged]
+        self.assertIn("22", pages)
+        self.assertIn("29", pages)
+        self.assertEqual(pages[0], "22")
+        p29_result = next(chunk for chunk in merged if chunk.page == "29")
+        self.assertEqual(p29_result.distance, 0.25)
+
+
+class RagPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multi_query_stream_combines_direct_and_alternative_chunks(self):
+        doc_id = uuid4()
+        p22 = RetrievedChunk("⑥ 실험실습비: 학생 교육·연수·실습 비용", "자체운영지침.pdf", "22", 0.31, doc_id, "자체운영지침.pdf", "기획처")
+        p29 = RetrievedChunk("⑭ 기자재구입비: 장비(H/W, S/W) 구축경비, 플랫폼 임차·사용", "자체운영지침.pdf", "29", 0.28, doc_id, "자체운영지침.pdf", "기획처")
+
         service = RagService.__new__(RagService)
-        service.weaviate = _FakeWeaviate([chunk])
         service.settings = Settings()
         service.embeddings = _FakeEmbeddings()
-        service.answer_chain = _FakeAnswerChain(["답변입니다."])
-        return service
+        service.expand_chain = _FakeExpandChain(
+            "1. 실험실습비 집행 기준 포함 항목\n"
+            "2. S/W 소프트웨어 플랫폼 임차 사용 기자재구입비"
+        )
+        service.weaviate = _FakeWeaviate(
+            by_keyword={"S/W": [p29], "실험실습비": [p22]},
+            default_chunks=[p22],
+        )
+        service.answer_chain = _FakeAnswerChain(["비교 ", "답변입니다."])
 
-    async def test_stream_emits_category_in_sources(self):
-        service = self._make_service()
+        events = [
+            item async for item in service.stream("AI 서비스는 실험실습비에 포함되나요?", [], _identity_visible)
+        ]
+
+        # 원문 + 확장 검색어 2개 = 총 3개 쿼리를 한 번에 임베딩 & 하이브리드 검색
+        self.assertEqual(len(service.embeddings.batches), 1)
+        self.assertEqual(len(service.embeddings.batches[0]), 3)
+        self.assertEqual(len(service.weaviate.search_calls), 3)
+
+        sources_event = next(data for event, data in events if event == "sources")
+        pages = {item["page"] for item in sources_event["items"]}
+        self.assertEqual(pages, {"22", "29"})
+        self.assertEqual(sources_event["items"][0]["category"], "기획처")
+        self.assertIn("기자재구입비", service.answer_chain.calls[0]["context"])
+        self.assertIn("실험실습비", service.answer_chain.calls[0]["context"])
+        self.assertEqual(events[-1][0], "done")
+
+    async def test_expand_error_falls_back_to_original_question(self):
+        doc_id = uuid4()
+        chunk = RetrievedChunk("휴학 규정", "학칙.pdf", "7", 0.2, doc_id, "학칙.pdf", "교무처")
+
+        service = RagService.__new__(RagService)
+        service.settings = Settings()
+        service.embeddings = _FakeEmbeddings()
+        service.expand_chain = _FakeExpandChain(RuntimeError("expand timeout"))
+        service.weaviate = _FakeWeaviate(by_keyword={}, default_chunks=[chunk])
+        service.answer_chain = _FakeAnswerChain(["답변입니다."])
+
         events = [
             item async for item in service.stream("휴학 알려줘", [], _identity_visible)
         ]
-        sources_event = next(data for event, data in events if event == "sources")
-        self.assertEqual(sources_event["items"][0]["category"], "교무처")
+        self.assertEqual(service.embeddings.batches, [["휴학 알려줘"]])
         self.assertEqual(events[-1][0], "done")
 
 
