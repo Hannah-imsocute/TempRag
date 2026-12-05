@@ -208,6 +208,16 @@ class MultiQueryAndRrfTests(unittest.TestCase):
         p29_result = next(chunk for chunk in merged if chunk.page == "29")
         self.assertEqual(p29_result.distance, 0.25)
 
+    def test_fuse_ranked_chunks_deduplicates_different_chunks_from_same_page(self):
+        doc_id = uuid4()
+        p35_a = RetrievedChunk("35쪽 앞부분 청크 텍스트", "부트캠프.pdf", "35", 0.20, doc_id, "부트캠프.pdf", "산학처")
+        p35_b = RetrievedChunk("35쪽 뒷부분 다른 청크 텍스트", "부트캠프.pdf", "35", 0.22, doc_id, "부트캠프.pdf", "산학처")
+        p29 = RetrievedChunk("29쪽 기자재구입비 S/W 임차", "혁신.pdf", "29", 0.28, uuid4(), "혁신.pdf", "기획처")
+
+        merged = fuse_ranked_chunks([[p35_a, p35_b, p29]], limit=2)
+        self.assertEqual([c.page for c in merged], ["35", "29"])
+        self.assertEqual(merged[0].text, "35쪽 앞부분 청크 텍스트")
+
 
 class RagPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_multi_query_stream_combines_direct_and_alternative_chunks(self):

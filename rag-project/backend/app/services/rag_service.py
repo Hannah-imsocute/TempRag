@@ -172,7 +172,19 @@ def fuse_ranked_chunks(
                 best_chunk[key] = chunk
 
     ordered_keys = sorted(scores, key=lambda key: (-scores[key], first_order[key]))
-    return [best_chunk[key] for key in ordered_keys[:limit]]
+    selected: list[RetrievedChunk] = []
+    seen_pages: set[tuple[str, str, str]] = set()
+    for key in ordered_keys:
+        chunk = best_chunk[key]
+        if chunk.page is not None:
+            page_key = (str(chunk.document_id or ""), chunk.title, chunk.page)
+            if page_key in seen_pages:
+                continue
+            seen_pages.add(page_key)
+        selected.append(chunk)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 # PDF에서 페이지별 텍스트 청크를 추출합니다.
