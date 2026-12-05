@@ -140,17 +140,22 @@ def parse_expanded_queries(
     return queries or [original_question]
 
 
-# 여러 검색어에서 얻은 결과 목록을 RRF(Reciprocal Rank Fusion)로 병합·중복 제거합니다.
+# 여러 검색어에서 얻은 결과 목록을 쿼리별 상위 보장 + RRF로 병합·중복 제거합니다.
 def fuse_ranked_chunks(
-    ranked_lists: list[list[RetrievedChunk]], limit: int, rrf_k: int = RRF_K,
+    ranked_lists: list[list[RetrievedChunk]],
+    limit: int,
+    rrf_k: int = RRF_K,
+    guaranteed_per_query: int = 2,
 ) -> list[RetrievedChunk]:
     scores: dict[tuple[str, str, str, str], float] = {}
     best_chunk: dict[tuple[str, str, str, str], RetrievedChunk] = {}
     first_order: dict[tuple[str, str, str, str], int] = {}
+    per_list_keys: list[list[tuple[str, str, str, str]]] = []
     seq = 0
 
     for results in ranked_lists:
         seen_in_list: set[tuple[str, str, str, str]] = set()
+        list_keys: list[tuple[str, str, str, str]] = []
         for rank, chunk in enumerate(results, start=1):
             key = (
                 str(chunk.document_id or ""),
@@ -161,6 +166,7 @@ def fuse_ranked_chunks(
             if key in seen_in_list:
                 continue
             seen_in_list.add(key)
+            list_keys.append(key)
             scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
             if key not in best_chunk:
                 best_chunk[key] = chunk
@@ -170,20 +176,45 @@ def fuse_ranked_chunks(
                 best_chunk[key].distance is None or chunk.distance < best_chunk[key].distance
             ):
                 best_chunk[key] = chunk
+        per_list_keys.append(list_keys)
 
-    ordered_keys = sorted(scores, key=lambda key: (-scores[key], first_order[key]))
     selected: list[RetrievedChunk] = []
+    seen_chunk_keys: set[tuple[str, str, str, str]] = set()
     seen_pages: set[tuple[str, str, str]] = set()
-    for key in ordered_keys:
+
+    def try_add(key: tuple[str, str, str, str]) -> bool:
+        if len(selected) >= limit or key in seen_chunk_keys:
+            return False
         chunk = best_chunk[key]
         if chunk.page is not None:
             page_key = (str(chunk.document_id or ""), chunk.title, chunk.page)
             if page_key in seen_pages:
-                continue
+                return False
             seen_pages.add(page_key)
+        seen_chunk_keys.add(key)
         selected.append(chunk)
+        return True
+
+    # 각 검색어(직접 항목·대안 비목 등)의 최상위 고유 페이지를 라운드로빈으로 먼저 확보합니다.
+    cursors = [0] * len(per_list_keys)
+    for _ in range(guaranteed_per_query):
         if len(selected) >= limit:
             break
+        for idx, list_keys in enumerate(per_list_keys):
+            if len(selected) >= limit:
+                break
+            while cursors[idx] < len(list_keys):
+                key = list_keys[cursors[idx]]
+                cursors[idx] += 1
+                if try_add(key):
+                    break
+
+    # 남은 슬롯은 전체 RRF 합산 순위로 채웁니다.
+    ordered_keys = sorted(scores, key=lambda key: (-scores[key], first_order[key]))
+    for key in ordered_keys:
+        if len(selected) >= limit:
+            break
+        try_add(key)
     return selected
 
 

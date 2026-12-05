@@ -218,6 +218,22 @@ class MultiQueryAndRrfTests(unittest.TestCase):
         self.assertEqual([c.page for c in merged], ["35", "29"])
         self.assertEqual(merged[0].text, "35쪽 앞부분 청크 텍스트")
 
+    def test_fuse_ranked_chunks_guarantees_alternative_query_top_pages(self):
+        # Q0와 Q1이 실험실습비 6개 페이지에 2표씩 몰아주더라도, Q2(기자재구입비)의 상위 2개 페이지가 밀리지 않아야 함
+        lab_doc = uuid4()
+        lab_pages = [
+            RetrievedChunk(f"실험실습비 {p}쪽", "지침.pdf", str(p), 0.25, lab_doc, "지침.pdf", "기획처")
+            for p in range(20, 26)
+        ]
+        equip_doc = uuid4()
+        equip_p30 = RetrievedChunk("기자재구입비 S/W 임차", "혁신.pdf", "30", 0.22, equip_doc, "혁신.pdf", "기획처")
+        equip_p31 = RetrievedChunk("기자재구입비 플랫폼", "AID.pdf", "31", 0.24, uuid4(), "AID.pdf", "기획처")
+
+        merged = fuse_ranked_chunks([lab_pages, lab_pages, [equip_p30, equip_p31]], limit=6)
+        merged_pages = {(c.title, c.page) for c in merged}
+        self.assertIn(("혁신.pdf", "30"), merged_pages)
+        self.assertIn(("AID.pdf", "31"), merged_pages)
+
 
 class RagPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_multi_query_stream_combines_direct_and_alternative_chunks(self):
