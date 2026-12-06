@@ -18,7 +18,7 @@ services:
       COOKIE_SECURE: "${COOKIE_SECURE:-false}"
       NO_PROXY: "localhost,127.0.0.1,ollama,weaviate,postgre"
       no_proxy: "localhost,127.0.0.1,ollama,weaviate,postgre"
-      LLM_MODEL: "${LLM_MODEL:-exaone3.5:7.8b}"
+      LLM_MODEL: "${LLM_MODEL:-gemma3:12b}"
       EMBEDDING_MODEL: "${EMBEDDING_MODEL:-snowflake-arctic-embed2}"
       WEAVIATE_HTTP_HOST: weaviate
       WEAVIATE_HTTP_PORT: "8080"
