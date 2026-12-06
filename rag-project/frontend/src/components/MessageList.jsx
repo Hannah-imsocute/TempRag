@@ -1,8 +1,41 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BookOpenText, FileText } from 'lucide-react';
 import { pdfUrl } from '../api/pdfs';
+import { createCitationLinksPlugin } from '../utils/citations';
+
+const MARKDOWN_COMPONENTS = {
+  a({ href, children, ...props }) {
+    const isPdfLink = typeof href === 'string' && href.startsWith('/api/pdfs/');
+    return (
+      <a
+        {...props}
+        href={href}
+        target={isPdfLink ? '_blank' : props.target}
+        rel={isPdfLink ? 'noopener noreferrer' : props.rel}
+        className={isPdfLink ? 'inline-citation-link' : props.className}
+      >
+        {children}
+      </a>
+    );
+  },
+};
+
+function AssistantMarkdown({ content, sources }) {
+  const remarkPlugins = useMemo(() => {
+    const citationPlugin = createCitationLinksPlugin(sources);
+    return citationPlugin ? [remarkGfm, citationPlugin] : [remarkGfm];
+  }, [sources]);
+
+  return (
+    <div className="markdown-content">
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={MARKDOWN_COMPONENTS}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
 
 function sourcesByFile(sources) {
   const files = new Map();
@@ -40,7 +73,7 @@ export default function MessageList({ messages, status }) {
                 {message.role === 'user' ? (
                   <span>{message.content}</span>
                 ) : message.content ? (
-                  <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>
+                  <AssistantMarkdown content={message.content} sources={message.sources} />
                 ) : message.interrupted ? null : (
                   <span className="typing-indicator" aria-label="답변 생성 중" />
                 )}
