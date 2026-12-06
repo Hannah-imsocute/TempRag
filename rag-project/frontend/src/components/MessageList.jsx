@@ -4,6 +4,22 @@ import remarkGfm from 'remark-gfm';
 import { BookOpenText, FileText } from 'lucide-react';
 import { pdfUrl } from '../api/pdfs';
 
+function sourcesByFile(sources) {
+  const files = new Map();
+  for (const source of sources) {
+    const key = source.document_id
+      ? `document:${source.document_id}`
+      : `legacy:${JSON.stringify([source.category ?? '', source.title])}`;
+    const file = files.get(key);
+    if (file) {
+      file.indices.push(source.index);
+    } else {
+      files.set(key, { key, source, indices: [source.index] });
+    }
+  }
+  return [...files.values()];
+}
+
 // 질문, 답변, 출처를 대화 순서대로 표시합니다.
 export default function MessageList({ messages, status }) {
   const scrollerRef = useRef(null);
@@ -33,17 +49,16 @@ export default function MessageList({ messages, status }) {
               {message.role === 'assistant' && message.sources?.length > 0 && (
                 <div className="sources-list">
                   <div className="sources-heading">참고한 학교 규정</div>
-                  {message.sources.map((source) => {
-                    const categoryPrefix = source.category ? `[${source.category}] ` : '';
-                    const label = `[${source.index}] ${categoryPrefix}${source.title}${source.page ? ` · ${source.page}쪽` : ''}`;
+                  {sourcesByFile(message.sources).map(({ key, source, indices }) => {
+                    const citation = `${source.title} · 출처 ${indices.map((index) => `[${index}]`).join(', ')}`;
                     return source.document_id ? (
-                      <a className="source-chip pdf-link" href={pdfUrl(source.document_id, source.page)}
-                        target="_blank" rel="noopener" title="PDF 새 탭에서 열기" key={source.index}>
-                        <FileText size={14} aria-hidden="true" />{label}
+                      <a className="source-chip pdf-link" href={pdfUrl(source.document_id)}
+                        target="_blank" rel="noopener" title={`${citation} · PDF 새 탭에서 열기`} key={key}>
+                        <FileText size={14} aria-hidden="true" />{source.title}
                       </a>
                     ) : (
-                      <span className="source-chip" key={source.index}>
-                        <FileText size={14} aria-hidden="true" />{label}
+                      <span className="source-chip" title={citation} key={key}>
+                        <FileText size={14} aria-hidden="true" />{source.title}
                       </span>
                     );
                   })}
