@@ -153,3 +153,49 @@ test('ReactMarkdown 실제 렌더링에서 대괄호가 포함된 본문 출처�
   assert.match(html, /class="inline-citation-link"/);
   assert.match(html, /target="_blank"/);
 });
+
+test('본문에 [N] 11쪽 형태의 내부 번호 인용이 남아 있어도 문서명·페이지 PDF 링크로 변환한다', () => {
+  const matcher = buildCitationMatcher(SAMPLE_SOURCES);
+  const nodes = splitTextToCitationNodes('실습 재료비 기준입니다 ([4] 11쪽).', matcher);
+  const links = nodes.filter((node) => node.type === 'link');
+
+  assert.equal(links.length, 1);
+  assert.equal(
+    links[0].url,
+    '/api/pdfs/55c8b1c0-6470-4a0d-ae66-fe5da1dff938/file#page=11',
+  );
+  assert.equal(
+    links[0].children[0].value,
+    '[2026 AID] AID(AI+Digital) 전환 중점 전문대학 지원사업 자체운영지침 11쪽',
+  );
+});
+
+test('[N] 뒤에 같은 문서명 인용이 바로 이어지면 중복 링크를 만들지 않는다', () => {
+  const matcher = buildCitationMatcher(SAMPLE_SOURCES);
+  const nodes = splitTextToCitationNodes(
+    '기준은 [2] (연성대학교 전문대학 혁신지원사업 자체운영지침 24쪽)에 있습니다.',
+    matcher,
+  );
+  const links = nodes.filter((node) => node.type === 'link');
+
+  assert.equal(links.length, 1);
+  assert.equal(
+    links[0].url,
+    '/api/pdfs/3c061abd-a432-45f2-b210-f755c2c0733f/file#page=24',
+  );
+});
+
+test('앞의 [2026 AID] 대괄호 접두어가 생략된 문서명도 PDF 링크로 연결한다', () => {
+  const matcher = buildCitationMatcher(SAMPLE_SOURCES);
+  const nodes = splitTextToCitationNodes(
+    'AID(AI+Digital) 전환 중점 전문대학 지원사업 자체운영지침 25쪽 참고',
+    matcher,
+  );
+  const links = nodes.filter((node) => node.type === 'link');
+
+  assert.equal(links.length, 1);
+  assert.equal(
+    links[0].url,
+    '/api/pdfs/55c8b1c0-6470-4a0d-ae66-fe5da1dff938/file#page=25',
+  );
+});

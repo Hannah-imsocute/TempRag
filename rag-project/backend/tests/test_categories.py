@@ -163,7 +163,7 @@ class CategoryHelpersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_category("가" * 101)
 
-    def test_build_context_includes_category_label(self):
+    def test_build_context_includes_category_label_without_numeric_index(self):
         chunk = RetrievedChunk(
             text="본문 내용",
             title="학칙.pdf",
@@ -172,7 +172,8 @@ class CategoryHelpersTests(unittest.TestCase):
             category="교무처",
         )
         ctx = build_context([chunk], 1000)
-        self.assertIn("[1] 출처: [교무처] 학칙.pdf, 페이지: 2", ctx)
+        self.assertIn("출처: [교무처] 학칙 2쪽", ctx)
+        self.assertNotIn("[1]", ctx)
 
 
 class MultiQueryAndRrfTests(unittest.TestCase):

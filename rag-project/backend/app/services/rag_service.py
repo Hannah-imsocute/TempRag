@@ -238,13 +238,21 @@ def read_pdf_chunks(file: BinaryIO) -> list[tuple[int, str]]:
     return chunks
 
 
-# 검색 결과를 길이 제한에 맞춰 답변 근거로 조합합니다.
+# 문서명에서 .pdf 확장자를 제거해 본문 인용 형식과 맞춥니다.
+def format_chunk_title(title: str) -> str:
+    cleaned = " ".join(title.split())
+    return cleaned[:-4] if cleaned.lower().endswith(".pdf") else cleaned
+
+
+# 검색 결과를 길이 제한에 맞춰 답변 근거로 조합합니다(내부 번호 [N] 미사용).
 def build_context(chunks: list[RetrievedChunk], max_chars: int) -> str:
     sections = []
     remaining = max_chars
-    for i, chunk in enumerate(chunks, start=1):
+    for chunk in chunks:
+        title = format_chunk_title(chunk.title)
         category_tag = f"[{chunk.category}] " if chunk.category else ""
-        prefix = f"[{i}] 출처: {category_tag}{chunk.title}" + (f", 페이지: {chunk.page}" if chunk.page else "") + "\n"
+        page_tag = f" {chunk.page}쪽" if chunk.page else ""
+        prefix = f"--- 출처: {category_tag}{title}{page_tag} ---\n"
         capacity = remaining - len(prefix) - 1
         if capacity <= 0:
             break
