@@ -5,29 +5,48 @@ const SKIP_NODE_TYPES = new Set([
   'linkReference',
   'definition',
   'code',
-  'inlineCode',
   'html',
 ]);
 
 const PAGE_SUFFIX =
   '(?:\\s*,?\\s*(?:페이지\\s*:?\\s*|제\\s*|p\\.\\s*)(\\d+)(?:\\s*[~\\-–]\\s*\\d+)?\\s*(?:쪽|페이지)?|\\s*,?\\s*(\\d+)(?:\\s*[~\\-–]\\s*\\d+)?\\s*(?:쪽|페이지))?';
 
+function toNfc(value) {
+  return String(value).normalize('NFC');
+}
+
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function normalizeSpacing(value) {
+  return toNfc(value)
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([(,])/g, '$1')
+    .replace(/([(,])\s*/g, '$1')
+    .replace(/\s+\)/g, ')')
+    .trim();
+}
+
 function normalizeKey(value) {
-  return value.replace(/\s+/g, ' ').trim().toLowerCase();
+  return normalizeSpacing(value).toLowerCase();
 }
 
 function toFlexibleRegex(value) {
-  return escapeRegex(value.replace(/\s+/g, ' ').trim()).replace(/\\ /g, '\\s+');
+  return escapeRegex(normalizeSpacing(value))
+    .replace(/ /g, '\\s+')
+    .replace(/\\\(/g, '\\s*\\(\\s*')
+    .replace(/\\\)/g, '\\s*\\)')
+    .replace(/,/g, '\\s*,\\s*');
 }
 
-const INDEX_CITATION_REGEX = new RegExp(`\\[(\\d{1,2})\\]${PAGE_SUFFIX}`, 'gi');
+const INDEX_CITATION_REGEX = new RegExp(
+  `(?:\\[\\[(\\d{1,2}(?:\\s*,\\s*\\d{1,2})*)\\]\\]|\\[(\\d{1,2}(?:\\s*,\\s*\\d{1,2})*)\\])${PAGE_SUFFIX}`,
+  'gi',
+);
 
 function formatDisplayTitle(title) {
-  return title
+  return toNfc(title)
     .replace(/\.pdf$/i, '')
     .replace(/(?:\s*\([^)]*\)|\s*(?:전문개정|일부개정|개정))+$/g, '')
     .replace(/\s+/g, ' ')
@@ -37,7 +56,7 @@ function formatDisplayTitle(title) {
 // 파일명에서 본문에 인용될 수 있는 대표 제목 변형 후보를 추출합니다.
 function extractTitleCandidates(title) {
   const candidates = new Set();
-  const base = title.replace(/\.pdf$/i, '').replace(/\s+/g, ' ').trim();
+  const base = toNfc(title).replace(/\.pdf$/i, '').replace(/\s+/g, ' ').trim();
   if (!base) return [];
   candidates.add(base);
 
@@ -70,27 +89,30 @@ export function buildCitationMatcher(sources) {
   const categories = new Set();
 
   for (const source of sources) {
-    if (!source?.document_id || !source?.title) continue;
-    const id = String(source.document_id);
-    let doc = docsById.get(id);
-    if (!doc) {
-      doc = { documentId: id, title: source.title, pages: new Set() };
-      docsById.set(id, doc);
+    if (!source?.title) continue;
+    const title = toNfc(source.title);
+    const id = source.document_id ? String(source.document_id) : null;
+    if (id) {
+      let doc = docsById.get(id);
+      if (!doc) {
+        doc = { documentId: id, title, pages: new Set() };
+        docsById.set(id, doc);
+      }
+      if (source.page) doc.pages.add(String(source.page));
+      if (source.category) categories.add(toNfc(source.category).trim());
     }
-    if (source.page) doc.pages.add(String(source.page));
-    if (source.category) categories.add(String(source.category).trim());
     const numericIndex = Number(source.index);
     if (Number.isInteger(numericIndex) && numericIndex > 0) {
       indexToSource.set(numericIndex, {
         documentId: id,
-        title: source.title,
-        displayTitle: formatDisplayTitle(source.title) || source.title.replace(/\.pdf$/i, ''),
+        title,
+        displayTitle: formatDisplayTitle(title) || title.replace(/\.pdf$/i, ''),
         page: source.page ? String(source.page) : undefined,
       });
     }
   }
 
-  if (docsById.size === 0) return null;
+  if (docsById.size === 0 && indexToSource.size === 0) return null;
 
   // 여러 문서가 같은 짧은 후보를 공유하면 오매칭 방지를 위해 제외합니다.
   const candidateHits = new Map();
@@ -148,7 +170,7 @@ function makeCitationLinkNode(url, tooltip, label, documentId) {
   };
 }
 
-// 본문에 남은 [N] 또는 [N] 11쪽 형태의 내부 번호 인용을 문서명·페이지 PDF 링크로 변환합니다.
+// 본문의 [[N]], [[1, 3]], [N] 11쪽 형태의 고정·번호 출처 토큰을 문서명·페이지 PDF 링크로 변환합니다.
 function replaceIndexCitations(nodes, indexToSource) {
   if (!indexToSource || indexToSource.size === 0) return nodes;
 
@@ -171,29 +193,58 @@ function replaceIndexCitations(nodes, indexToSource) {
 
     while ((match = INDEX_CITATION_REGEX.exec(text)) !== null) {
       const matchedText = match[0];
-      const sourceIndex = Number(match[1]);
-      const explicitPage = match[2] || match[3];
-      const source = indexToSource.get(sourceIndex);
-      if (!source) continue;
+      const doubleInner = match[1];
+      const singleInner = match[2];
+      const isDoubleBracket = Boolean(doubleInner);
+      const explicitPage = match[3] || match[4];
+
+      const indices = (doubleInner || singleInner)
+        .split(',')
+        .map((part) => Number(part.trim()));
+      const resolved = indices.map((idx) => indexToSource.get(idx));
+      if (resolved.some((source) => !source)) continue;
+
+      // 단일 대괄호 [N]은 실제 PDF 링크가 하나라도 있을 때만 치환해 일반 번호 오탐을 피합니다.
+      if (!isDoubleBracket && !resolved.some((source) => source.documentId)) {
+        continue;
+      }
 
       const after = text.slice(match.index + matchedText.length);
       // 바로 뒤에 같은 문서 링크가 괄호로 이어지는 경우([9] (학칙 13쪽)) 중복 치환을 피합니다.
-      if (nextDocId && nextDocId === source.documentId && /^\s*\(?$/.test(after)) {
+      if (
+        resolved.length === 1 &&
+        nextDocId &&
+        resolved[0].documentId &&
+        nextDocId === resolved[0].documentId &&
+        /^\s*\(?$/.test(after)
+      ) {
         continue;
       }
 
       if (match.index > lastIndex) {
         result.push({ type: 'text', value: text.slice(lastIndex, match.index) });
+      } else if (matchedAny && result.length > 0 && result[result.length - 1].type === 'link') {
+        // [[1]][[3]]처럼 공백 없이 붙은 인접 토큰 사이에 구분자를 넣어 가독성을 유지합니다.
+        result.push({ type: 'text', value: ', ' });
       }
 
-      const page = explicitPage || source.page;
-      const url = pdfUrl(source.documentId, page);
-      const label = page ? `${source.displayTitle} ${page}쪽` : source.displayTitle;
-      const tooltip = page
-        ? `${source.title} (${page}쪽) · PDF 새 탭에서 열기`
-        : `${source.title} · PDF 새 탭에서 열기`;
+      resolved.forEach((source, idx) => {
+        if (idx > 0) {
+          result.push({ type: 'text', value: ', ' });
+        }
+        const page = resolved.length === 1 ? explicitPage || source.page : source.page;
+        const label = page ? `${source.displayTitle} ${page}쪽` : source.displayTitle;
+        if (source.documentId) {
+          const url = pdfUrl(source.documentId, page);
+          const tooltip = page
+            ? `${source.title} (${page}쪽) · PDF 새 탭에서 열기`
+            : `${source.title} · PDF 새 탭에서 열기`;
+          result.push(makeCitationLinkNode(url, tooltip, label, source.documentId));
+        } else {
+          result.push({ type: 'text', value: label });
+        }
+      });
 
-      result.push(makeCitationLinkNode(url, tooltip, label, source.documentId));
       lastIndex = match.index + matchedText.length;
       matchedAny = true;
     }
@@ -208,9 +259,10 @@ function replaceIndexCitations(nodes, indexToSource) {
 }
 
 // 일반 텍스트를 일반 텍스트 노드와 PDF 링크 노드의 배열로 분해합니다.
-export function splitTextToCitationNodes(text, matcher) {
-  if (!text || !matcher) return [{ type: 'text', value: text }];
+export function splitTextToCitationNodes(rawText, matcher) {
+  if (!rawText || !matcher) return [{ type: 'text', value: rawText }];
 
+  const text = toNfc(rawText);
   const { regex, candidateToDoc, indexToSource } = matcher;
   const nodes = [];
   if (regex) {
@@ -267,6 +319,17 @@ export function createCitationLinksPlugin(sources) {
         for (const child of node.children) {
           if (child.type === 'text') {
             nextChildren.push(...splitTextToCitationNodes(child.value, matcher));
+          } else if (child.type === 'inlineCode') {
+            const converted = splitTextToCitationNodes(child.value, matcher);
+            const changed =
+              converted.length !== 1 ||
+              converted[0].type !== 'text' ||
+              converted[0].value !== toNfc(child.value);
+            if (changed) {
+              nextChildren.push(...converted);
+            } else {
+              nextChildren.push(child);
+            }
           } else {
             visit(child);
             nextChildren.push(child);

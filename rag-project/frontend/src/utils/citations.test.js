@@ -199,3 +199,100 @@ test('앞의 [2026 AID] 대괄호 접두어가 생략된 문서명도 PDF 링크
     '/api/pdfs/55c8b1c0-6470-4a0d-ae66-fe5da1dff938/file#page=25',
   );
 });
+
+test('NFD 파일명(macOS 업로드)·공백 차이·인라인 코드 백틱으로 감싼 출처도 PDF 링크로 변환한다', () => {
+  const nfdSources = [
+    {
+      index: 1,
+      document_id: '281afe8e-a5b7-480e-823c-b92fae2172e4',
+      category: '기획처(대학규정, 혁신, AID)'.normalize('NFD'),
+      title: '2-1-1 학칙 개정 전문(19770301제정,20260825개정).pdf'.normalize('NFD'),
+      page: '1',
+    },
+  ];
+  const matcher = buildCitationMatcher(nfdSources);
+  const nodes = splitTextToCitationNodes(
+    '"본 대학은 경기도 안양시 만안구 양화로 37번길 34에 둔다." [2-1-1  학칙 개정 전문 (19770301제정, 20260825개정) 1쪽]',
+    matcher,
+  );
+  const links = nodes.filter((node) => node.type === 'link');
+  assert.equal(links.length, 1);
+  assert.equal(
+    links[0].url,
+    '/api/pdfs/281afe8e-a5b7-480e-823c-b92fae2172e4/file#page=1',
+  );
+
+  const plugin = createCitationLinksPlugin(nfdSources);
+  const tree = {
+    type: 'root',
+    children: [
+      {
+        type: 'paragraph',
+        children: [
+          {
+            type: 'inlineCode',
+            value: '[2-1-1 학칙 개정 전문(19770301제정,20260825개정) 1쪽]',
+          },
+          {
+            type: 'inlineCode',
+            value: 'npm run build',
+          },
+        ],
+      },
+    ],
+  };
+  plugin()(tree);
+  const children = tree.children[0].children;
+  assert.equal(children.filter((node) => node.type === 'link').length, 1);
+  assert.equal(children.at(-1).type, 'inlineCode');
+  assert.equal(children.at(-1).value, 'npm run build');
+});
+
+test('고정 출처 토큰([[1]], [[1]][[3]], [[1, 3]])을 문서명·페이지 PDF 링크로 변환한다', () => {
+  const matcher = buildCitationMatcher(SAMPLE_SOURCES);
+
+  const single = splitTextToCitationNodes('인정됩니다 [[1]].', matcher);
+  assert.equal(single.filter((node) => node.type === 'link').length, 1);
+  assert.equal(
+    single.find((node) => node.type === 'link').url,
+    '/api/pdfs/bc6f7427-8f58-4193-9048-10e6bb35b02d/file#page=38',
+  );
+  assert.equal(
+    single.find((node) => node.type === 'link').children[0].value,
+    '[2026 부트캠프] 연성대학교 자체운영지침 38쪽',
+  );
+
+  const adjacent = splitTextToCitationNodes('근거는 [[1]][[3]]입니다.', matcher);
+  const adjacentLinks = adjacent.filter((node) => node.type === 'link');
+  assert.equal(adjacentLinks.length, 2);
+  assert.equal(adjacent[2].type, 'text');
+  assert.equal(adjacent[2].value, ', ');
+
+  const grouped = splitTextToCitationNodes('참고 [[2, 4]]', matcher);
+  const groupedLinks = grouped.filter((node) => node.type === 'link');
+  assert.equal(groupedLinks.length, 2);
+  assert.equal(
+    groupedLinks[0].url,
+    '/api/pdfs/3c061abd-a432-45f2-b210-f755c2c0733f/file#page=24',
+  );
+  assert.equal(
+    groupedLinks[1].url,
+    '/api/pdfs/55c8b1c0-6470-4a0d-ae66-fe5da1dff938/file#page=11',
+  );
+});
+
+test('document_id가 없는 legacy 출처의 [[N]] 토큰도 문서명·쪽수 텍스트로 읽기 좋게 치환한다', () => {
+  const legacySources = [
+    {
+      index: 1,
+      title: '2-1-2 학칙시행세칙(20260304 개정).pdf',
+      page: '5',
+    },
+  ];
+  const matcher = buildCitationMatcher(legacySources);
+  const nodes = splitTextToCitationNodes('졸업 기준입니다 [[1]].', matcher);
+  assert.equal(
+    nodes.map((node) => node.value).join(''),
+    '졸업 기준입니다 2-1-2 학칙시행세칙 5쪽.',
+  );
+});
