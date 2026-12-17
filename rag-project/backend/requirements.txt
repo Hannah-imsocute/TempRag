@@ -2,6 +2,7 @@ fastapi>=0.115,<1
 uvicorn>=0.30,<1
 python-multipart>=0.0.9,<1
 pypdf>=6,<7
+pdfplumber>=0.11.7,<0.12
 httpx>=0.27,<1
 langchain-core>=1.4.7,<2
 langchain-ollama>=1.2,<2

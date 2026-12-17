@@ -1,11 +1,22 @@
 import { createSseParser } from './sse';
 
 // 질문을 보내고 SSE 응답을 이벤트별로 전달합니다.
-export async function streamChat(conversationId, question, callbacks, signal) {
-  const response = await fetch('/api/chat/stream', {
+export async function streamChat(conversationId, question, callbacks, signal, attachment) {
+  const headers = { Accept: 'text/event-stream' };
+  let body;
+  if (attachment) {
+    body = new FormData();
+    body.append('conversation_id', conversationId);
+    body.append('question', question);
+    body.append('file', attachment.file);
+    body.append('compare', String(attachment.compare));
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({ conversation_id: conversationId, question });
+  }
+  const response = await fetch(attachment ? '/api/chat/review' : '/api/chat/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ conversation_id: conversationId, question }),
+    headers, body,
     signal,
   });
 
@@ -15,6 +26,7 @@ export async function streamChat(conversationId, question, callbacks, signal) {
   }
   if (!response.body) throw new Error('브라우저가 스트리밍 응답을 지원하지 않습니다.');
 
+  callbacks.onAccepted?.();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let completed = false;

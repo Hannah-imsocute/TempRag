@@ -6,6 +6,8 @@ import { pdfUrl } from '../api/pdfs';
 import { createCitationLinksPlugin } from '../utils/citations';
 
 const MARKDOWN_COMPONENTS = {
+  // 첨부 문서에서 유도한 외부 이미지 요청으로 대화 내용이 전송되지 않게 합니다.
+  img({ alt }) { return alt || null; },
   a({ href, children, ...props }) {
     const isPdfLink = typeof href === 'string' && href.startsWith('/api/pdfs/');
     return (

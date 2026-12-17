@@ -41,6 +41,7 @@ export default function App() {
 function Workspace({ user, onLogout }) {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 700);
   const [view, setView] = useState('chat');
+  const [attachment, setAttachment] = useState(null);
   const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
@@ -87,6 +88,7 @@ function Workspace({ user, onLogout }) {
     selectionRef.current = null;
     setMessages([]);
     setSelectedId(null);
+    setAttachment(null);
     setDraft('');
     setStatus('');
     setError('');
@@ -153,7 +155,7 @@ function Workspace({ user, onLogout }) {
   }
 
   // 질문을 전송하고 수신한 답변과 출처를 표시합니다.
-  async function sendQuestion(text) {
+  async function sendQuestion(text, pdf = null) {
     const question = text.trim();
     if (!question || controllerRef.current || loading || deleting) return;
     const controller = new AbortController();
@@ -161,7 +163,7 @@ function Workspace({ user, onLogout }) {
     controllerRef.current = controller;
     setError('');
     setIsStreaming(true);
-    setStatus('질문을 보내고 있습니다...');
+    setStatus(pdf ? '첨부 PDF를 읽고 있습니다...' : '질문을 보내고 있습니다...');
     const current = () => controllerRef.current === controller;
     const updateAnswer = (update) => {
       if (current()) setMessages((previous) => previous.map((message) =>
@@ -175,13 +177,18 @@ function Workspace({ user, onLogout }) {
         chatId = chat.id;
         setSelectedId(chatId);
       }
-      setDraft('');
-      setMessages((previous) => [
-        ...previous,
-        { id: `question-${answerId}`, role: 'user', content: question },
-        { id: answerId, role: 'assistant', content: '', sources: [] },
-      ]);
       await streamChat(chatId, question, {
+        onAccepted() {
+          if (!current()) return;
+          setDraft('');
+          setAttachment(null);
+          const label = pdf ? `${pdf.compare ? '학교 규정과 비교' : 'PDF 자체 검토'} · ${pdf.file.name}\n` : '';
+          setMessages((previous) => [
+            ...previous,
+            { id: `question-${answerId}`, role: 'user', content: label + question },
+            { id: answerId, role: 'assistant', content: '', sources: [] },
+          ]);
+        },
         onStatus(message) {
           if (current()) setStatus(message);
         },
@@ -191,7 +198,7 @@ function Workspace({ user, onLogout }) {
         onDelta(chunk) {
           updateAnswer((message) => ({ content: message.content + chunk }));
         },
-      }, controller.signal);
+      }, controller.signal, pdf);
     } catch (problem) {
       if (current() && problem.name === 'AbortError') {
         updateAnswer(() => ({ interrupted: true }));
@@ -244,9 +251,9 @@ function Workspace({ user, onLogout }) {
             </div>
             <div className="composer-region">
               <div className="composer-width">
-                <Composer value={draft} onChange={setDraft} onSubmit={sendQuestion} isStreaming={isStreaming}
+                <Composer attachment={attachment} setAttachment={setAttachment} value={draft} onChange={setDraft} onSubmit={sendQuestion} isStreaming={isStreaming}
                   disabled={deleting} onStop={() => controllerRef.current?.abort()} />
-                {hasMessages ? (
+                {attachment ? null : hasMessages ? (
                   <p className="disclaimer">중요한 학사 결정은 학교 공지와 담당 부서에서 확인하세요.</p>
                 ) : (
                   <div className="example-list" role="group" aria-label="예시 질문">

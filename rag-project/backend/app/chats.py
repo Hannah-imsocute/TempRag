@@ -6,12 +6,14 @@ import logging
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from app.auth import User
 from app.database import operation
 from app.schemas import ChatRequest
+from app.services.pdf_review import MAX_BYTES, extract_pdf
+from app.services.rag_service import EmbeddingError
 from app.sse import encode_sse
 
 router = APIRouter(prefix="/api/chat")
@@ -86,9 +88,31 @@ async def conversation(conversation_id: UUID, request: Request, user: User):
     return {**chat, "messages": messages}
 
 
+@router.post("/review")
+async def review_pdf(
+    request: Request, user: User, file: UploadFile, conversation_id: UUID = Form(),
+    question: str = Form(min_length=1, max_length=3000), compare: bool = Form(False),
+):
+    await owned_conversation(request.app.state.db, conversation_id, user["id"])
+    name = " ".join((file.filename or "").split())
+    if not name.lower().endswith(".pdf") or len(name) > 255:
+        raise HTTPException(422, "파일명이 255자 이하인 PDF를 선택해 주세요.")
+    try:
+        pages = await asyncio.to_thread(extract_pdf, await file.read(MAX_BYTES + 1))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    body = ChatRequest(conversation_id=conversation_id, question=question)
+    mode = "학교 규정과 비교" if compare else "PDF 자체 검토"
+    return await chat_response(body, request, user, pages, compare, f"{mode} · {name}\n")
+
+
 # 질문을 접수하고 규정 기반 답변을 SSE로 반환합니다.
 @router.post("/stream")
 async def stream_chat(body: ChatRequest, request: Request, user: User):
+    return await chat_response(body, request, user)
+
+
+async def chat_response(body, request, user, pages=None, compare=False, prefix=""):
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "질문을 입력해 주세요.")
@@ -114,7 +138,7 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                 async with connection.transaction():
                     first = await connection.fetchval("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=$1)", chat_id)
                     await connection.execute(
-                        "INSERT INTO messages (conversation_id, role, content) VALUES ($1, 'user', $2)", chat_id, question
+                        "INSERT INTO messages (conversation_id, role, content) VALUES ($1, 'user', $2)", chat_id, prefix + question
                     )
                     await connection.execute(
                         "UPDATE conversations SET updated_at=now(), title=CASE WHEN $2 THEN $3 ELSE title END WHERE id=$1",
@@ -158,7 +182,11 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                 sources = []
                 saved = False
                 try:
-                    async with aclosing(state.rag.stream(question, history, visible_chunks)) as responses:
+                    responses = (
+                        state.rag.review(question, pages, compare, visible_chunks)
+                        if pages else state.rag.stream(question, history, visible_chunks)
+                    )
+                    async with aclosing(responses):
                         async for event, data in responses:
                             if event == "sources":
                                 sources = data["items"]
@@ -180,6 +208,8 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
                             )
         except asyncio.CancelledError:
             raise
+        except EmbeddingError as error:
+            yield encode_sse("error", {"message": str(error)})
         except HTTPException as error:
             yield encode_sse("error", {"message": error.detail})
         except Exception:

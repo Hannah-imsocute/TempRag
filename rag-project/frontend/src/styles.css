@@ -770,3 +770,17 @@ button:disabled { cursor: default; opacity: .52; }
 @media (prefers-reduced-motion: reduce) {
   .example-button { transition: none; }
 }
+
+.attach-pdf, .pdf-filename button {
+  display: inline-flex; align-items: center; gap: 5px; background: transparent;
+  border: 0; border-radius: 8px; padding: 7px; color: var(--accent-hover); font-size: .83rem;
+}
+.attach-pdf:hover, .pdf-filename button:hover { background: var(--accent-soft); }
+.composer-bottom .composer-hint { margin-right: auto; }
+.pdf-review { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px;
+  padding: 9px 12px; border-radius: 12px; background: var(--rail); font-size: .85rem; }
+.pdf-filename { display: flex; align-items: center; gap: 7px; width: 100%; }
+.pdf-filename span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pdf-review select { background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 5px; }
+.pdf-review small { color: var(--muted); }
+.pdf-error { color: var(--danger); font-size: .85rem; }
