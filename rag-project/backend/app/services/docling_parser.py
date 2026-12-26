@@ -76,7 +76,7 @@ def _parse_md_row(line: str) -> list[str]:
         stripped = stripped[1:]
     if stripped.endswith("|"):
         stripped = stripped[:-1]
-    return [" ".join(cell.replace("\\|", "|").split()) for cell in stripped.split("|")]
+    return [" ".join(cell.replace("\\|", "|").split()) for cell in re.split(r"(?<!\\)\|", stripped)]
 
 
 def markdown_tables_to_rows(markdown: str, prev_headers: list[str] | None = None) -> tuple[str, list[str] | None]:
@@ -106,13 +106,13 @@ def markdown_tables_to_rows(markdown: str, prev_headers: list[str] | None = None
                 if len(row_cells) < len(header_cells):
                     row_cells.extend([""] * (len(header_cells) - len(row_cells)))
                 elif len(row_cells) > len(header_cells):
-                    row_cells = row_cells[:len(header_cells)]
+                    row_cells = row_cells[:len(header_cells)-1] + [" | ".join(row_cells[len(header_cells)-1:])]
                 matrix.append(row_cells)
                 i += 1
 
-            inherited = prev_headers if first_table else None
+            inherited = prev_headers if first_table and not any(header_cells) else None
             first_table = False
-            rows, headers = format_rows_with_headers(matrix, inherited_headers=inherited)
+            rows, headers = format_rows_with_headers(matrix[1:] if inherited else matrix, inherited_headers=inherited)
             if rows:
                 out.extend(rows)
                 if headers:
@@ -154,11 +154,7 @@ def extract_pdf_pages_docling(data: bytes, filename: str = "document.pdf") -> li
     pages: list[str] = []
     prev_headers: list[str] | None = None
     for page_no in range(1, max_page + 1):
-        try:
-            page_md = doc.export_to_markdown(page_no=page_no)
-        except Exception:
-            page_md = ""
-        text, next_headers = markdown_tables_to_rows(page_md, prev_headers=prev_headers)
+        text, next_headers = structured_page(doc, page_no, prev_headers)
         prev_headers = next_headers
         pages.append(text)
     return pages
@@ -190,12 +186,105 @@ def extract_specific_pdf_pages_docling(
                 target_no = doc_pages[offset]
             else:
                 continue
-            try:
-                page_md = doc.export_to_markdown(page_no=target_no)
-            except Exception:
-                page_md = ""
-            text, next_headers = markdown_tables_to_rows(page_md, prev_headers=prev_headers)
+            text, next_headers = structured_page(doc, target_no, prev_headers)
             prev_headers = next_headers
             if text:
                 extracted[orig_page] = text
     return extracted
+
+
+def structured_page(doc, page_no, previous=None):
+    """Use Docling cells before Markdown serialization. Preserve document reading order."""
+    try:
+        blocks = []
+        headers = None
+        for item, _ in doc.iterate_items(page_no=page_no):
+            data = getattr(item, "data", None)
+            if not hasattr(data, "grid"):
+                if getattr(item, "text", None):
+                    blocks.append(item.text)
+                continue
+            grid = data.grid
+            matrix = [[cell.text for cell in row] for row in grid]
+            if not matrix:
+                continue
+            explicit = any(c.column_header for c in grid[0])
+            inherited = previous if not blocks and not explicit else None
+            if not explicit and not inherited and all(c.text for c in grid[0]):
+                # Do not consume a possible data row as column names.
+                inherited = [f"{i+1}열" for i in range(len(grid[0]))]
+            rows, headers = format_rows_with_headers(matrix, inherited)
+            if not rows:
+                raise ValueError("unstructured table")
+            blocks.extend(rows)
+        if blocks:
+            return "\n".join(blocks), headers
+    except (AttributeError, ValueError, TypeError, IndexError):
+        logger.debug("Docling grid unavailable", exc_info=True)
+    return markdown_tables_to_rows(doc.export_to_markdown(page_no=page_no), previous)
+
+
+def merge_page(original, candidate):
+    """Replace table rows only when numeric content and shape survive."""
+    from collections import Counter
+    from .pdf_review import _rows_look_broken
+    if not candidate.strip():
+        return original
+    if not original.strip():
+        return candidate
+    old = original.splitlines()
+    rows = [line for line in old if line.startswith(ROW)]
+    new = [line for line in candidate.splitlines() if line.startswith(ROW)]
+    if not new or len(new) < len(rows) or _rows_look_broken(new):
+        return original
+
+    def numbers(lines):
+        values = [field.partition(": ")[2] for line in lines for field in line.split(" | ")]
+        return Counter(re.findall(r"-?\d+(?:\.\d+)?", " ".join(values).replace(",", "")))
+
+    if numbers(rows) - numbers(new):
+        return original
+    if not rows:
+        return original + "\n" + "\n".join(new)
+    if sum(r.count("미기재") for r in new) > sum(r.count("미기재") for r in rows):
+        return original
+    if len(new) == len(rows):
+        replacements = iter(new)
+        if any(len(n.split(" | ")) < len(o.split(" | ")) for o, n in zip(rows, new)):
+            return original
+        return "\n".join(next(replacements) if line.startswith(ROW) else line for line in old)
+    start = old.index(rows[0])
+    if old[start:start+len(rows)] != rows:
+        return original
+    return "\n".join(old[:start] + new + old[start+len(rows):])
+
+
+def refine_pages(data, pages, targets, filename, progress=None):
+    """Run bounded batches, escalating weak FAST results only."""
+    if not targets or not is_docling_enabled():
+        return pages
+    size = 10 if len(targets) > DOCLING_FAST_MAX_PAGES else DOCLING_FAST_MAX_PAGES
+    fast = len(targets) > DOCLING_ACCURATE_MAX_PAGES
+    for start in range(0, len(targets), size):
+        batch = targets[start:start+size]
+        if progress:
+            progress(f"복합 표 분석 {start+len(batch)}/{len(targets)}쪽")
+        for quick in ([True, False] if fast else [False]):
+            try:
+                result = extract_specific_pdf_pages_docling(data, batch, filename=filename, fast=quick)
+            except ImportError:
+                return pages
+            except Exception:
+                logger.warning("표 보강 실패 %s %s", filename, batch, exc_info=True)
+                continue
+            retry = []
+            for n in batch:
+                candidate = result.get(n, "")
+                merged = merge_page(pages[n-1], candidate)
+                if merged == pages[n-1] and candidate != merged:
+                    retry.append(n)
+                pages[n-1] = merged
+            if not retry:
+                break
+            batch = retry
+    return pages

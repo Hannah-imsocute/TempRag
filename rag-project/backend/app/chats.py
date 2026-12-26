@@ -3,6 +3,7 @@ from contextlib import aclosing
 from dataclasses import replace
 import json
 import logging
+import re
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
@@ -12,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from app.auth import User
 from app.database import operation
 from app.schemas import ChatRequest
+from app.services import private_documents as private
 from app.services.attachment_parser import (
     MAX_FILES,
     MAX_OCR_PAGES,
@@ -91,7 +93,17 @@ async def conversation(conversation_id: UUID, request: Request, user: User):
         for source in legacy_sources:
             if source["title"] in by_filename:
                 source["document_id"] = by_filename[source["title"]]
-    return {**chat, "messages": messages}
+    return {**chat, "messages": messages, "attachments": await private.metadata(db, conversation_id)}
+
+
+@router.delete("/conversations/{conversation_id}/attachments/{key}", status_code=204)
+async def detach(conversation_id: UUID, key: int, request: Request, user: User):
+    db = request.app.state.db
+    async with operation(db, f"chat:{conversation_id}") as conn:
+        if conn is None:
+            raise HTTPException(409, "답변 생성이 끝난 뒤 해제해 주세요.")
+        await owned_conversation(conn, conversation_id, user["id"])
+        await conn.execute("DELETE FROM chat_attachments WHERE conversation_id=$1 AND id=$2", conversation_id, key)
 
 
 @router.post("/review")
@@ -135,6 +147,7 @@ async def review_documents(
         names.append(name)
 
     body = ChatRequest(conversation_id=conversation_id, question=question)
+    compare = compare or requests_comparison(question)
     mode = "학교 규정과 비교" if compare else "첨부 문서 자체 검토"
     return await chat_response(body, request, user, attachments=prepared, compare=compare, prefix=f"{mode} · {', '.join(names)}\n")
 
@@ -143,6 +156,12 @@ async def review_documents(
 @router.post("/stream")
 async def stream_chat(body: ChatRequest, request: Request, user: User):
     return await chat_response(body, request, user)
+
+
+def requests_comparison(question):
+    if re.search(r"(비교|대조)\s*(없이|말고|하지|제외)", question):
+        return False
+    return bool(re.search(r"(학교\s*규정|학칙|규정).{0,15}(비교|대조|부합|위반|맞는지)(?!하지\s*마)", question))
 
 
 async def chat_response(body, request, user, attachments=None, compare=False, prefix=""):
@@ -212,12 +231,27 @@ async def chat_response(body, request, user, attachments=None, compare=False, pr
                     return result
 
                 fragments = []
+                active = attachments
+                comparing = compare
+                if not active:
+                    active = await private.load(connection, chat_id, question, state.rag, history)
+                    if active:
+                        saved_mode = await connection.fetchval("SELECT compare_documents FROM conversations WHERE id=$1", chat_id)
+                        comparing = requests_comparison(question) or (saved_mode if body.compare is None else body.compare)
+                        await connection.execute("UPDATE conversations SET compare_documents=$2 WHERE id=$1", chat_id, comparing)
+                        yield encode_sse("attachments", {"items": await private.metadata(connection, chat_id)})
+
+                async def persist():
+                    fallback = await private.save(connection, chat_id, active, comparing, state.rag)
+                    return {"items": await private.metadata(connection, chat_id), "fallback": fallback}
+
                 sources = []
                 saved = False
                 try:
                     responses = (
-                        state.rag.review_attachments(question, attachments, compare, visible_chunks)
-                        if attachments else state.rag.stream(question, history, visible_chunks)
+                        state.rag.review_attachments(question, active, comparing, visible_chunks,
+                            persist=persist if attachments else None, history=[] if attachments else history)
+                        if active else state.rag.stream(question, history, visible_chunks)
                     )
                     async with aclosing(responses):
                         async for event, data in responses:

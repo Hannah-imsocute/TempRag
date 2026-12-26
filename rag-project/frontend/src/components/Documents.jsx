@@ -180,7 +180,7 @@ export default function Documents() {
         body.append('category', category);
         if (useVision) body.append('use_vision', 'true');
         try {
-          await requestJson('/api/pdfs', { method: 'POST', body });
+          await runIndexJob(file.name, body);
           completed++;
         } catch (error) {
           failures.push(`${file.name} · ${error.message}`);
@@ -195,6 +195,24 @@ export default function Documents() {
     }
   }
 
+  async function runIndexJob(filename, body) {
+    const { id } = await requestJson('/api/pdfs/jobs', { method: 'POST', body });
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const job = await requestJson(`/api/pdfs/jobs/${id}`);
+      if (job.state === 'done') return;
+      if (job.state === 'error') throw new Error(job.message);
+      setProgress(`${filename} · ${job.message}`);
+    }
+  }
+
+  function reindex(doc) {
+    const body = new FormData();
+    body.append('document_id', doc.id);
+    body.append('use_vision', String(useVision));
+    return runIndexJob(doc.filename, body);
+  }
+
   // 단일 PDF를 최신 표 파서(또는 비전 보조)로 재색인합니다.
   async function reindexDocument(doc) {
     if (busy || doc.status !== 'ready') return;
@@ -203,8 +221,7 @@ export default function Documents() {
     const suffix = useVision ? ' (표 비전 보조)' : '';
     setProgress(`재색인 중 · ${doc.filename}${suffix}`);
     try {
-      const params = useVision ? '?use_vision=true' : '';
-      await requestJson(`/api/pdfs/${doc.id}/reindex${params}`, { method: 'POST' });
+      await reindex(doc);
       setProgress(`재색인 완료 · ${doc.filename}${suffix}`);
       setRevision((value) => value + 1);
     } catch (error) {
@@ -226,12 +243,11 @@ export default function Documents() {
     setErrors([]);
     let completed = 0;
     const failures = [];
-    const params = useVision ? '?use_vision=true' : '';
     try {
       for (const [index, doc] of readyDocs.entries()) {
         setProgress(`재색인 중 ${index + 1}/${readyDocs.length} · ${doc.filename}`);
         try {
-          await requestJson(`/api/pdfs/${doc.id}/reindex${params}`, { method: 'POST' });
+          await reindex(doc);
           completed++;
         } catch (error) {
           failures.push(`${doc.filename} · ${error.message}`);
@@ -413,7 +429,7 @@ export default function Documents() {
           </p>
         </div>
         <div className="explorer-head-actions">
-          <label className="vision-toggle" title="스캔 페이지나 병합이 깨진 표 페이지(최대 5쪽)만 선별해 gemma3 비전으로 보조 추출합니다">
+          <label className="vision-toggle" title="스캔 페이지나 병합이 깨진 표 페이지(최대 5쪽)만 선별해 설정된 비전 모델으로 보조 추출합니다">
             <input
               type="checkbox"
               checked={useVision}

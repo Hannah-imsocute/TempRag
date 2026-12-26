@@ -800,3 +800,27 @@ button:disabled { cursor: default; opacity: .52; }
 }
 .explorer-file-reindex:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
 .explorer-file-reindex:disabled { opacity: .4; cursor: default; }
+
+.active-documents {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 22vh;
+  overflow: auto;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.active-documents button, .active-documents select {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 6px 10px;
+  border: 1px solid #bcd6e9;
+  border-radius: 10px;
+  background: #eff7ff;
+  color: #224b72;
+  font: inherit;
+}
+.active-documents button:hover { background: #dceeff; }

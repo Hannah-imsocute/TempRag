@@ -159,7 +159,9 @@ def format_rows_with_headers(
     if (
         inherited_headers
         and len(inherited_headers) == cols
-        and _looks_like_data_row(cleaned[0])
+        and cleaned[0] != inherited_headers
+        and not any(a and a == b for a, b in zip(cleaned[0], inherited_headers))
+        and any(cleaned[0])
     ):
         labels = list(inherited_headers)
         data_rows = cleaned
@@ -228,6 +230,22 @@ def _find_page_tables(page):
     return valid, bool(valid)
 
 
+class PageHeaders(list):
+    def __init__(self, headers, table, page):
+        super().__init__(headers)
+        self.edges = [col.bbox[0] / page.width for col in table.columns] + [table.bbox[2] / page.width]
+        self.at_end = table.bbox[3] >= page.height * .78
+
+    def continues(self, table, page):
+        edges = [col.bbox[0] / page.width for col in table.columns] + [table.bbox[2] / page.width]
+        if not self.at_end or table.bbox[1] > page.height * .22 or len(edges) != len(self.edges):
+            return False
+        if any(abs(x-y) > .025 for x, y in zip(edges, self.edges)):
+            return False
+        title = "".join(c["text"] for c in page.chars if c["bottom"] <= table.bbox[1])
+        return not re.search(r"별표|제\s*\d+\s*조|표\s*\d+", title)
+
+
 def layout_text(
     page,
     prev_headers: list[str] | None = None,
@@ -250,13 +268,15 @@ def layout_text(
         matrix = _extract_table_with_rowspans(table)
         # 페이지 첫 번째 표에만 직전 페이지 헤더 계승을 허용합니다.
         use_inherited = prev_headers if idx == 0 else None
+        if isinstance(use_inherited, PageHeaders) and not use_inherited.continues(table, page):
+            use_inherited = None
         rows, headers = format_rows_with_headers(matrix, inherited_headers=use_inherited)
         if rows:
             if _rows_look_broken(rows):
                 has_complex_table = True
             tables.append((table.bbox, rows))
             if headers:
-                last_headers = headers
+                last_headers = PageHeaders(headers, table, page)
     if not tables:
         if return_complex:
             return None, None, False
@@ -389,11 +409,11 @@ def read_pages(data, allow_blank=False, with_complex=False):
     return result
 
 
-def sections(pages, size):
+def sections(pages, size, labels=None):
     section = ""
     for number, text in enumerate(pages, 1):
         while text:
-            label = f"\n[첨부 {number}쪽]\n"
+            label = f"\n[첨부 {number}쪽]\n" if not labels else f"\n[{labels[number-1][:size//3]}]\n"
             remaining = size - len(section) - len(label)
             if remaining < 200:
                 yield section

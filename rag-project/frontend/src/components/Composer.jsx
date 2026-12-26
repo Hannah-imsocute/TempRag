@@ -88,7 +88,7 @@ export default function Composer({ attachment, setAttachment, value, onChange, o
     setError('');
     setAttachment({
       files: next,
-      compare: attachment ? attachment.compare : true,
+      compare: attachment ? attachment.compare : false,
     });
   }
 
@@ -209,7 +209,7 @@ export default function Composer({ attachment, setAttachment, value, onChange, o
           <small>
             {isStreaming
               ? '첨부 문서를 읽고 있습니다…'
-              : `이번 질문에만 사용 · PDF·HWP·HWPX·DOCX·이미지(OCR) 지원 (${files.length}/${MAX_FILES})`}
+              : `추출 본문은 이 대화에 저장 · 해제 또는 대화 삭제 시 제거 (${files.length}/${MAX_FILES})`}
           </small>
         </div>
       )}

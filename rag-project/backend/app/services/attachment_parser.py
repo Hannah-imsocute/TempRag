@@ -31,7 +31,7 @@ HWP_EXTENDED_CONTROLS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 1
 
 @dataclass
 class PendingOcrPage:
-    """비전 LLM(gemma3) OCR이 필요한 페이지/이미지 항목."""
+    """비전 LLM(gemma3:12b) OCR이 필요한 페이지/이미지 항목."""
     page_index: int  # pages 리스트 내 인덱스
     label: str
     image_bytes: bytes
@@ -44,6 +44,7 @@ class PreparedAttachment:
     pages: list[str]
     ocr_tasks: list[PendingOcrPage] = field(default_factory=list)
     skipped_ocr_pages: list[int] = field(default_factory=list)
+    selected: set[int] | None = None
 
 
 def _local_name(tag: str) -> str:
@@ -471,18 +472,8 @@ def prepare_attachment(filename: str, data: bytes, remaining_ocr_budget: int = M
 
     if ext == ".pdf":
         pages, complex_pages = extract_pdf_with_complex_pages(data, allow_blank=True)
-        # 기하학적 병합 셀·복합 표가 감지된 페이지(최대 10쪽)만 Docling(page_range)으로 정밀 보강합니다.
-        if complex_pages:
-            from app.services.docling_parser import extract_specific_pdf_pages_docling, is_docling_enabled
-
-            if is_docling_enabled():
-                try:
-                    refined = extract_specific_pdf_pages_docling(data, complex_pages[:10], filename=filename)
-                    for page_no, text in refined.items():
-                        if 1 <= page_no <= len(pages) and text.strip():
-                            pages[page_no - 1] = text
-                except Exception:
-                    pass
+        from .docling_parser import refine_pages
+        refine_pages(data, pages, complex_pages, filename)
         blank_indices = [
             idx for idx, text in enumerate(pages)
             if len(text.strip()) < MIN_TEXT_CHARS_FOR_NON_SCAN
