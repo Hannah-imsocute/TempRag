@@ -174,6 +174,7 @@ async def open_pdf(document_id: UUID, request: Request, user: User):
 async def upload_pdf(
     file: UploadFile, request: Request, admin: Admin,
     category: str = Form(default=DEFAULT_CATEGORY),
+    use_vision: bool = Form(default=False),
 ):
     try:
         normalized_category = normalize_category(category)
@@ -187,14 +188,19 @@ async def upload_pdf(
     if await file.read(5) != b"%PDF-":
         raise HTTPException(400, "유효한 PDF 파일이 아닙니다.")
     await file.seek(0)
+    state = request.app.state
     try:
-        chunks = await run_in_threadpool(read_pdf_chunks, file.file)
+        if use_vision:
+            raw_bytes = await file.read()
+            await file.seek(0)
+            chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes)
+        else:
+            chunks = await run_in_threadpool(read_pdf_chunks, file.file)
     except (PyPdfError, ValueError) as error:
         raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error
     if not chunks:
         raise HTTPException(422, "PDF에서 추출할 텍스트가 없습니다.")
 
-    state = request.app.state
     path = state.uploads_dir / name
     async with operation(state.db, f"pdf:{name}") as connection:
         if connection is None or path.exists():
@@ -275,6 +281,61 @@ async def update_pdf_category(
         except Exception:
             logger.warning("Weaviate 카테고리 메타데이터 동기화 실패: %s", document_id, exc_info=True)
         return updated
+
+
+# 기존 PDF 문서를 최신 표 파서(선택적 비전 보조 포함)로 다시 색인합니다.
+@router.post("/{document_id}/reindex")
+async def reindex_pdf(
+    document_id: UUID,
+    request: Request,
+    admin: Admin,
+    use_vision: bool = Query(default=False),
+):
+    state = request.app.state
+    document = await state.db.fetchrow("SELECT * FROM pdf_documents WHERE id=$1", document_id)
+    if not document:
+        raise HTTPException(404, "문서를 찾을 수 없습니다.")
+    name = document["filename"]
+    path = state.uploads_dir / name
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(404, "서버에 원본 PDF 파일이 없어 재색인할 수 없습니다.")
+
+    async with operation(state.db, f"pdf:{name}") as connection:
+        if connection is None:
+            raise HTTPException(409, "문서가 처리 중입니다. 잠시 후 다시 시도해 주세요.")
+        try:
+            if use_vision:
+                raw_bytes = await run_in_threadpool(path.read_bytes)
+                chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes)
+            else:
+                def _read_from_disk():
+                    with path.open("rb") as fp:
+                        return read_pdf_chunks(fp)
+                chunks = await run_in_threadpool(_read_from_disk)
+        except (PyPdfError, ValueError) as error:
+            raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error
+        if not chunks:
+            raise HTTPException(422, "PDF에서 추출할 텍스트가 없습니다.")
+
+        await connection.execute("UPDATE pdf_documents SET status='indexing' WHERE id=$1", document_id)
+        try:
+            await state.rag.weaviate.delete_pdf(
+                document["id"], name, document["collection"], document["legacy"],
+            )
+            await state.rag.index_pdf(document["id"], name, chunks, category=document["category"])
+            return await connection.fetchrow(
+                f"""UPDATE pdf_documents
+                    SET status='ready', legacy=false, collection=$2, chunk_count=$3
+                    WHERE id=$1 RETURNING {FIELDS}""",
+                document_id, state.settings.weaviate_collection, len(chunks),
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            if isinstance(error, EmbeddingError):
+                raise HTTPException(503, str(error)) from error
+            logger.exception("PDF 재색인 실패: %s", document_id)
+            raise HTTPException(502, "PDF 재색인에 실패했습니다. 잠시 후 다시 시도해 주세요.") from error
 
 
 # 선택한 PDF와 연결된 벡터를 삭제합니다.

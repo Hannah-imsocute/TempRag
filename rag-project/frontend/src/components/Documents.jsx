@@ -11,6 +11,7 @@ import {
   FolderPlus,
   FolderUp,
   GripVertical,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -57,6 +58,7 @@ export default function Documents() {
   const [dragOverCategory, setDragOverCategory] = useState(null);
   const [draggingDocId, setDraggingDocId] = useState(null);
   const [uploadTargetCategory, setUploadTargetCategory] = useState(DEFAULT_CATEGORY);
+  const [useVision, setUseVision] = useState(false);
 
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -176,6 +178,7 @@ export default function Documents() {
         const body = new FormData();
         body.append('file', file);
         body.append('category', category);
+        if (useVision) body.append('use_vision', 'true');
         try {
           await requestJson('/api/pdfs', { method: 'POST', body });
           completed++;
@@ -186,6 +189,56 @@ export default function Documents() {
       }
       setExpanded((prev) => new Set([...prev, ...touchedFolders]));
       setProgress(`${completed}개 등록 완료${failures.length ? ` · ${failures.length}건 안내` : ''}`);
+      setErrors(failures);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 단일 PDF를 최신 표 파서(또는 비전 보조)로 재색인합니다.
+  async function reindexDocument(doc) {
+    if (busy || doc.status !== 'ready') return;
+    setBusy(true);
+    setErrors([]);
+    const suffix = useVision ? ' (표 비전 보조)' : '';
+    setProgress(`재색인 중 · ${doc.filename}${suffix}`);
+    try {
+      const params = useVision ? '?use_vision=true' : '';
+      await requestJson(`/api/pdfs/${doc.id}/reindex${params}`, { method: 'POST' });
+      setProgress(`재색인 완료 · ${doc.filename}${suffix}`);
+      setRevision((value) => value + 1);
+    } catch (error) {
+      setProgress('');
+      setErrors([`${doc.filename} · ${error.message}`]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 등록된 모든 PDF를 순서대로 재색인합니다.
+  async function reindexAllDocuments() {
+    const readyDocs = (documents || []).filter((doc) => doc.status === 'ready');
+    if (busy || readyDocs.length === 0) return;
+    const modeLabel = useVision ? '표 비전(OCR) 보조 포함' : '최신 표 파서';
+    if (!window.confirm(`등록된 PDF ${readyDocs.length}건을 ${modeLabel} 모드로 모두 재색인할까요?`)) return;
+
+    setBusy(true);
+    setErrors([]);
+    let completed = 0;
+    const failures = [];
+    const params = useVision ? '?use_vision=true' : '';
+    try {
+      for (const [index, doc] of readyDocs.entries()) {
+        setProgress(`재색인 중 ${index + 1}/${readyDocs.length} · ${doc.filename}`);
+        try {
+          await requestJson(`/api/pdfs/${doc.id}/reindex${params}`, { method: 'POST' });
+          completed++;
+        } catch (error) {
+          failures.push(`${doc.filename} · ${error.message}`);
+        }
+        setRevision((value) => value + 1);
+      }
+      setProgress(`${completed}/${readyDocs.length}건 재색인 완료${failures.length ? ` · ${failures.length}건 오류` : ''}`);
       setErrors(failures);
     } finally {
       setBusy(false);
@@ -360,6 +413,24 @@ export default function Documents() {
           </p>
         </div>
         <div className="explorer-head-actions">
+          <label className="vision-toggle" title="표가 많거나 스캔된 PDF 페이지를 gemma3 비전으로 보조 추출합니다(속도 느림)">
+            <input
+              type="checkbox"
+              checked={useVision}
+              disabled={busy}
+              onChange={(event) => setUseVision(event.target.checked)}
+            />
+            <span>표 비전(OCR) 보조</span>
+          </label>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={busy || !totalDocs}
+            onClick={reindexAllDocuments}
+            title="등록된 모든 PDF를 최신 표 파서로 다시 색인합니다"
+          >
+            <RefreshCw size={15} />전체 재색인
+          </button>
           <button
             type="button"
             className="primary-button"
@@ -603,6 +674,16 @@ export default function Documents() {
                                 <span className="explorer-meta-text">{registeredOn}</span>
                                 <span className="explorer-meta-text">{size}</span>
                               </span>
+                              <button
+                                type="button"
+                                className="explorer-file-reindex"
+                                disabled={busy || doc.status !== 'ready'}
+                                aria-label={`${doc.filename} 재색인`}
+                                title={useVision ? '표 비전(OCR) 보조 포함 재색인' : '최신 표 파서로 재색인'}
+                                onClick={() => reindexDocument(doc)}
+                              >
+                                <RefreshCw size={14} />
+                              </button>
                               <button
                                 type="button"
                                 className="explorer-file-delete"

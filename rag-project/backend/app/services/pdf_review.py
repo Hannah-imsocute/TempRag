@@ -1,6 +1,7 @@
 """Shared PDF layout extraction and resource-limited chat attachment processing."""
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -10,34 +11,221 @@ MAX_CHARS = 50000
 
 ROW = "[표 행] "
 
+# 데이터 행(숫자·단위·금액·날짜 등)으로 보이는 셀 패턴 — 다중 헤더 오탐 및 연속 표 판별에 사용합니다.
+_DATA_VALUE_RE = re.compile(
+    r"(?:^\d+(?:[.,]\d+)?$|\d+\s*(?:학점|원|만원|천원|%|명|시간|회|일|주|개월|년|쪽|페이지|호|조|등급)|"
+    r"\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}|이상$|이하$|이내$|미만$|초과$)"
+)
 
-def format_rows(matrix):
-    """Keep empty cells in their original columns. Never forward-fill merged cells."""
-    if len(matrix) < 2 or len(matrix[0]) < 2:
+
+def _clean_cell(cell) -> str:
+    return " ".join((cell or "").split())
+
+
+def _looks_like_data_row(cells: list[str]) -> bool:
+    non_empty = [c for c in cells if c]
+    if not non_empty:
+        return False
+    return any(_DATA_VALUE_RE.search(c) for c in non_empty)
+
+
+def _detect_header_depth(cleaned_matrix: list[list[str]]) -> int:
+    """2~3단 병합 헤더(예: '졸업학점' 아래 '계 | 전공 | 교양')를 안전하게 감지합니다."""
+    if len(cleaned_matrix) < 3:
+        return 1
+    first = cleaned_matrix[0]
+    cols = len(first)
+    # 1행이 이미 모든 열에 서로 다른 텍스트가 채워져 있으면 단일 헤더로 간주합니다.
+    if all(first) and len(set(first)) == cols:
+        return 1
+
+    depth = 1
+    max_depth = min(3, len(cleaned_matrix) - 1)
+    while depth < max_depth:
+        candidate = cleaned_matrix[depth]
+        if not any(candidate) or _looks_like_data_row(candidate):
+            break
+        # 상위 헤더에 빈 칸(가로 병합)이나 중복 그룹명이 있고, 후보 행이 하위 열 제목을 채워주는 경우만 병합 헤더로 인정합니다.
+        prev = cleaned_matrix[depth - 1]
+        fills_gap = any(not prev[c] and candidate[c] for c in range(cols))
+        subdivides_group = any(
+            prev[c] and prev.count(prev[c]) > 1 and candidate[c] and candidate[c] != prev[c]
+            for c in range(cols)
+        )
+        if not (fills_gap or subdivides_group):
+            break
+        depth += 1
+    return depth
+
+
+def _build_header_labels(header_rows: list[list[str]]) -> list[str]:
+    """단일 또는 다중 헤더 행을 '상위 - 하위' 열 제목으로 결합합니다."""
+    cols = len(header_rows[0])
+    if len(header_rows) == 1:
+        headers = header_rows[0]
+        return [
+            h if h and headers.count(h) == 1 else f"{i}열 {h}".strip()
+            for i, h in enumerate(headers, 1)
+        ]
+
+    # 다중 헤더의 상위 행은 오른쪽 하위 헤더가 존재하는 빈 칸으로만 가로 병합(colspan)을 펼칩니다.
+    expanded: list[list[str]] = []
+    for r_idx, row in enumerate(header_rows):
+        filled = list(row)
+        if r_idx < len(header_rows) - 1:
+            below = header_rows[r_idx + 1]
+            for c in range(1, cols):
+                if not filled[c] and filled[c - 1] and below[c]:
+                    filled[c] = filled[c - 1]
+        expanded.append(filled)
+
+    combined: list[str] = []
+    for c in range(cols):
+        parts: list[str] = []
+        for row in expanded:
+            val = row[c]
+            if val and (not parts or parts[-1] != val):
+                parts.append(val)
+        combined.append(" - ".join(parts))
+
+    return [
+        h if h and combined.count(h) == 1 else f"{i}열 {h}".strip()
+        for i, h in enumerate(combined, 1)
+    ]
+
+
+def _extract_table_with_rowspans(table) -> list[list[str | None]]:
+    """pdfplumber Table에서 실제 기하학적 세로 병합(rowspan)만 상위 값을 상속합니다.
+
+    테두리가 있는 진짜 빈 칸은 None/"" 그대로 유지해 '미기재'로 보존합니다.
+    """
+    matrix = table.extract()
+    if not matrix:
         return []
-    headers = [" ".join((cell or "").split()) for cell in matrix[0]]
-    if not any(headers):
-        return []
-    labels = [h if h and headers.count(h) == 1 else f"{i}열 {h}".strip()
-              for i, h in enumerate(headers, 1)]
-    rows = []
-    for row in matrix[1:]:
+    rows_obj = getattr(table, "rows", None)
+    if not rows_obj or len(rows_obj) != len(matrix):
+        return matrix
+
+    # 각 행의 대표 수직 중심(y_mid)을 계산합니다.
+    row_mids: list[float | None] = []
+    for row_obj in rows_obj:
+        boxes = [box for box in row_obj.cells if box is not None]
+        if boxes:
+            top = min(b[1] for b in boxes)
+            bottom = max(b[3] for b in boxes)
+            row_mids.append((top + bottom) / 2.0)
+        else:
+            row_mids.append(None)
+
+    result = [list(row) for row in matrix]
+    ncols = len(result[0])
+    # 각 열에서 직전에 유효한 셀 박스(x0, top, x1, bottom)와 텍스트를 추적합니다.
+    last_box: list[tuple[float, float, float, float] | None] = [None] * ncols
+    last_val: list[str | None] = [None] * ncols
+
+    for r_idx, row_obj in enumerate(rows_obj):
+        row_cells = row_obj.cells
+        y_mid = row_mids[r_idx]
+        for c_idx in range(min(ncols, len(row_cells))):
+            box = row_cells[c_idx]
+            val = result[r_idx][c_idx]
+            if box is not None:
+                last_box[c_idx] = box
+                last_val[c_idx] = val
+            elif (
+                val in (None, "")
+                and last_box[c_idx] is not None
+                and last_val[c_idx] not in (None, "")
+                and y_mid is not None
+                and last_box[c_idx][3] >= y_mid - 1.0
+            ):
+                # 셀 박스가 없고 직전 병합 셀의 하단(bottom)이 현재 행까지 걸쳐 있을 때만 세로 병합으로 상속합니다.
+                result[r_idx][c_idx] = last_val[c_idx]
+    return result
+
+
+def format_rows_with_headers(
+    matrix, inherited_headers: list[str] | None = None,
+) -> tuple[list[str], list[str] | None]:
+    """표를 [표 행] 문자열로 변환하고, 다음 페이지 연속 표에 넘길 헤더 목록을 함께 반환합니다."""
+    if not matrix or len(matrix[0]) < 2:
+        return [], None
+    cols = len(matrix[0])
+    cleaned = [[_clean_cell(cell) for cell in row] for row in matrix if len(row) == cols]
+    if not cleaned:
+        return [], None
+
+    # 직전 페이지에서 이어지는 연속 표인지 판별합니다.
+    if (
+        inherited_headers
+        and len(inherited_headers) == cols
+        and _looks_like_data_row(cleaned[0])
+    ):
+        labels = list(inherited_headers)
+        data_rows = cleaned
+    else:
+        if len(cleaned) < 2 or not any(cleaned[0]):
+            return [], None
+        header_depth = _detect_header_depth(cleaned)
+        labels = _build_header_labels(cleaned[:header_depth])
+        data_rows = cleaned[header_depth:]
+
+    rows: list[str] = []
+    for row in data_rows:
         if not any(row):
             continue
-        values = [" ".join((cell or "").split()) or "미기재" for cell in row]
+        values = [cell or "미기재" for cell in row]
         rows.append(ROW + " | ".join(f"{h}: {v}" for h, v in zip(labels, values, strict=True)))
+    return rows, (labels if rows else None)
+
+
+def format_rows(matrix):
+    """Keep empty cells in their original columns. Supports multi-row headers without guessing blank cells."""
+    rows, _ = format_rows_with_headers(matrix)
     return rows
 
 
-def layout_text(page):
+def _find_page_tables(page):
+    tables = page.find_tables()
+    if tables:
+        return tables
+    # 세로선이 생략된 관공서/대학 규정 표를 위해 가로선 기반 보조 탐지를 시도합니다.
+    try:
+        candidates = page.find_tables(table_settings={
+            "vertical_strategy": "text",
+            "horizontal_strategy": "lines",
+            "min_words_vertical": 3,
+        })
+    except Exception:
+        return []
+    valid = []
+    for tbl in candidates:
+        extracted = tbl.extract()
+        if extracted and len(extracted) >= 2 and 2 <= len(extracted[0]) <= 12:
+            valid.append(tbl)
+    return valid
+
+
+def layout_text(page, prev_headers: list[str] | None = None, return_headers: bool = False):
     from pdfplumber.utils import extract_text
+    raw_tables = _find_page_tables(page)
+    if not raw_tables:
+        return (None, None) if return_headers else None
+
     tables = []
-    for table in page.find_tables():
-        rows = format_rows(table.extract())
+    last_headers = None
+    for idx, table in enumerate(raw_tables):
+        matrix = _extract_table_with_rowspans(table)
+        # 페이지 첫 번째 표에만 직전 페이지 헤더 계승을 허용합니다.
+        use_inherited = prev_headers if idx == 0 else None
+        rows, headers = format_rows_with_headers(matrix, inherited_headers=use_inherited)
         if rows:
             tables.append((table.bbox, rows))
+            if headers:
+                last_headers = headers
     if not tables:
-        return None
+        return (None, None) if return_headers else None
+
     # Emit each table once, with the surrounding article and footer outside the grid.
     blocks = []
     prose = [[] for _ in range(len(tables) + 1)]
@@ -52,7 +240,8 @@ def layout_text(page):
             blocks.append(extract_text(chars).strip())
         if i < len(tables):
             blocks.extend(tables[i][1])
-    return "\n".join(blocks)
+    joined = "\n".join(blocks)
+    return (joined, last_headers) if return_headers else joined
 
 
 def page_texts(reader, file):
@@ -64,16 +253,21 @@ def page_texts(reader, file):
             layouts = stack.enter_context(pdfplumber.open(file)).pages
         except Exception:
             layouts = []
+        prev_headers: list[str] | None = None
         for i, page in enumerate(reader.pages):
             text = None
+            next_headers = None
             if i < len(layouts):
                 try:
-                    text = layout_text(layouts[i])
+                    text, next_headers = layout_text(
+                        layouts[i], prev_headers=prev_headers, return_headers=True,
+                    )
                 except Exception:
                     # Some PDFs are readable only by pypdf.
                     pass
                 finally:
                     layouts[i].close()
+            prev_headers = next_headers
             yield (text or page.extract_text() or "").replace("\x00", "").strip()
 
 

@@ -293,6 +293,92 @@ class VisionReviewPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("수업운영규정 출석인정" in q for q in embedded_queries))
         self.assertEqual(events[-1][0], "done")
 
+    async def test_read_pdf_chunks_with_vision_only_ocrs_blank_or_table_pages(self):
+        rag = RagService.__new__(RagService)
+        rag.settings = Settings()
+        rag.ocr_image = AsyncMock(side_effect=["[표 행] 과정: 4년제 | 총학점: 130학점", "스캔 3쪽 본문"])
+
+        fake_pages = ["일반 텍스트 1쪽 내용입니다 충분히 깁니다.", "[표 행] 1열: 깨진표", ""]
+        fake_splitter = type("Splitter", (), {"split_text": staticmethod(lambda text: [text] if text else [])})()
+        with patch("app.services.rag_service.PdfReader") as reader_cls, \
+             patch("app.services.rag_service.PDF_SPLITTER", fake_splitter), \
+             patch("app.services.rag_service.page_texts", return_value=iter(fake_pages)), \
+             patch("app.services.attachment_parser.render_pdf_pages_to_png", return_value={1: b"P2", 2: b"P3"}) as render_mock:
+            reader_cls.return_value.is_encrypted = False
+            chunks = await rag.read_pdf_chunks_with_vision(b"%PDF-1.4 fake")
+
+        render_mock.assert_called_once_with(b"%PDF-1.4 fake", [1, 2])
+        self.assertEqual(rag.ocr_image.await_count, 2)
+        joined = "\n".join(text for _, text in chunks)
+        self.assertIn("일반 텍스트 1쪽", joined)
+        self.assertIn("과정: 4년제 | 총학점: 130학점", joined)
+        self.assertIn("스캔 3쪽 본문", joined)
+
+
+class AdvancedTableParserTests(unittest.TestCase):
+    def test_multi_row_merged_header_combines_group_and_subheaders(self):
+        from app.services.pdf_review import format_rows_with_headers
+
+        matrix = [
+            ["구분", "졸업학점", None, None],
+            [None, "계", "전공", "교양"],
+            ["4년제 학사", "130학점 이상", "90학점 이상", "25학점 이상"],
+            ["전문기술석사", "27학점 이상", "", None],
+        ]
+        rows, headers = format_rows_with_headers(matrix)
+        self.assertEqual(headers, ["구분", "졸업학점 - 계", "졸업학점 - 전공", "졸업학점 - 교양"])
+        self.assertEqual(
+            rows[0],
+            "[표 행] 구분: 4년제 학사 | 졸업학점 - 계: 130학점 이상 | 졸업학점 - 전공: 90학점 이상 | 졸업학점 - 교양: 25학점 이상",
+        )
+        self.assertEqual(
+            rows[1],
+            "[표 행] 구분: 전문기술석사 | 졸업학점 - 계: 27학점 이상 | 졸업학점 - 전공: 미기재 | 졸업학점 - 교양: 미기재",
+        )
+
+    def test_cross_page_continuation_table_inherits_previous_headers(self):
+        from app.services.pdf_review import format_rows_with_headers
+
+        prev_headers = ["구분", "졸업학점 - 계", "졸업학점 - 전공", "졸업학점 - 교양"]
+        next_page_matrix = [
+            ["2년제 전문학사", "80학점 이상", "60학점 이상", "10학점 이상"],
+            ["3년제 전문학사", "120학점 이상", "90학점 이상", "15학점 이상"],
+        ]
+        rows, headers = format_rows_with_headers(next_page_matrix, inherited_headers=prev_headers)
+        self.assertEqual(headers, prev_headers)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("구분: 2년제 전문학사 | 졸업학점 - 계: 80학점 이상", rows[0])
+
+    def test_geometric_rowspan_inherits_only_merged_cells_and_keeps_empty_cells(self):
+        from app.services.pdf_review import _extract_table_with_rowspans
+
+        class _Row:
+            def __init__(self, cells):
+                self.cells = cells
+
+        class _FakeTable:
+            def __init__(self):
+                # Row 0: header; Row 1: col0 spans y=20..60 (covers row1 y=20..40 and row2 y=40..60)
+                # Row 2: col0 is None (merged!), col2 has its own box (40..60) with empty text (genuinely empty!)
+                self.rows = [
+                    _Row([(0, 0, 50, 20), (50, 0, 100, 20), (100, 0, 150, 20)]),
+                    _Row([(0, 20, 50, 60), (50, 20, 100, 40), (100, 20, 150, 40)]),
+                    _Row([None, (50, 40, 100, 60), (100, 40, 150, 60)]),
+                ]
+
+            def extract(self):
+                return [
+                    ["구분", "학제", "비고"],
+                    ["전문학사", "2년제", "80학점"],
+                    [None, "3년제", ""],
+                ]
+
+        resolved = _extract_table_with_rowspans(_FakeTable())
+        # col0 of row 2 was geometrically merged -> inherited "전문학사"
+        self.assertEqual(resolved[2][0], "전문학사")
+        # col2 of row 2 had its own bordered box -> stays empty (becomes "미기재" in format_rows)
+        self.assertEqual(resolved[2][2], "")
+
 
 if __name__ == "__main__":
     unittest.main()

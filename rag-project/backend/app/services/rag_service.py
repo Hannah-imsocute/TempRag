@@ -529,6 +529,45 @@ class RagService:
             )
         await self.weaviate.store_pdf(document_id, name, embedded, category=category)
 
+    # 표가 포함되거나 텍스트가 빈(스캔) PDF 페이지만 비전 모델로 보조 추출해 청크를 만듭니다.
+    async def read_pdf_chunks_with_vision(
+        self, data: bytes, max_vision_pages: int = 20,
+    ) -> list[tuple[int, str]]:
+        from io import BytesIO
+        from app.services.attachment_parser import MIN_TEXT_CHARS_FOR_NON_SCAN, render_pdf_pages_to_png
+
+        def _extract_pages() -> list[str]:
+            buf = BytesIO(data)
+            reader = PdfReader(buf)
+            if reader.is_encrypted:
+                raise ValueError("Encrypted PDF")
+            return list(page_texts(reader, buf))
+
+        pages = await asyncio.to_thread(_extract_pages)
+        vision_indices = [
+            idx for idx, text in enumerate(pages)
+            if len(text.strip()) < MIN_TEXT_CHARS_FOR_NON_SCAN or ROW in text
+        ][:max_vision_pages]
+
+        if vision_indices:
+            rendered = await asyncio.to_thread(render_pdf_pages_to_png, data, vision_indices)
+            for idx in vision_indices:
+                png = rendered.get(idx)
+                if not png:
+                    continue
+                try:
+                    vision_text = await self.ocr_image(png)
+                except VisionOcrError:
+                    logger.warning("비전 표 보조 추출 실패(%d쪽) — 기본 추출 텍스트 유지", idx + 1, exc_info=True)
+                    continue
+                if vision_text:
+                    pages[idx] = vision_text
+
+        chunks: list[tuple[int, str]] = []
+        for page_number, text in enumerate(pages, start=1):
+            chunks.extend((page_number, chunk) for chunk in split_page(text))
+        return chunks
+
     # 질문과 관련된 근거를 검색하고 답변 이벤트를 생성합니다.
     async def stream(
         self, question: str, history: list[dict[str, str]],
