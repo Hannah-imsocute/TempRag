@@ -220,6 +220,15 @@ class MultiQueryAndRrfTests(unittest.TestCase):
         self.assertEqual([c.page for c in merged], ["35", "29"])
         self.assertEqual(merged[0].text, "35쪽 앞부분 청크 텍스트")
 
+    def test_fuse_ranked_chunks_keeps_both_prose_and_table_from_same_page(self):
+        doc_id = uuid4()
+        p33_prose = RetrievedChunk("33쪽 강사료 지급 기준 설명 문단", "부트캠프.pdf", "33", 0.18, doc_id, "부트캠프.pdf", "산학처")
+        p33_table = RetrievedChunk("[표 행] 등급: A등급 | 1시간: 400,000원", "부트캠프.pdf", "33", 0.20, doc_id, "부트캠프.pdf", "산학처")
+
+        merged = fuse_ranked_chunks([[p33_prose, p33_table]], limit=2)
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(any("[표 행]" in c.text for c in merged))
+
     def test_fuse_ranked_chunks_guarantees_alternative_query_top_pages(self):
         # Q0와 Q1이 실험실습비 6개 페이지에 2표씩 몰아주더라도, Q2(기자재구입비)의 상위 2개 페이지가 밀리지 않아야 함
         lab_doc = uuid4()

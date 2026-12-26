@@ -268,17 +268,20 @@ def fuse_ranked_chunks(
 
     selected: list[RetrievedChunk] = []
     seen_chunk_keys: set[tuple[str, str, str, str]] = set()
-    seen_pages: set[tuple[str, str, str]] = set()
+    # 같은 페이지에서 일반 문단(False) 1개 + 표 청크(True) 1개는 함께 허용해
+    # 설명 문단 때문에 같은 쪽의 핵심 표 청크가 탈락하지 않도록 합니다.
+    seen_page_slots: set[tuple[str, str, str, bool]] = set()
 
     def try_add(key: tuple[str, str, str, str]) -> bool:
         if len(selected) >= limit or key in seen_chunk_keys:
             return False
         chunk = best_chunk[key]
         if chunk.page is not None:
-            page_key = (str(chunk.document_id or ""), chunk.title, chunk.page)
-            if page_key in seen_pages:
+            is_table = ROW in chunk.text
+            page_slot = (str(chunk.document_id or ""), chunk.title, chunk.page, is_table)
+            if page_slot in seen_page_slots:
                 return False
-            seen_pages.add(page_key)
+            seen_page_slots.add(page_slot)
         seen_chunk_keys.add(key)
         selected.append(chunk)
         return True
