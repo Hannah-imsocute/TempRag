@@ -106,7 +106,9 @@ REVIEW_QUERY_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 TABLE_GUIDE = (
-    "표는 질문 대상에 해당하는 행을 선택하고 열 이름과 값, 단위, 이상·이하 조건을 함께 표시하세요. "
+    "표는 질문 대상에 해당하는 행을 선택하고, 각 `[표 행]`의 `열: 값` 쌍을 한 칸씩 정확히 대조해 "
+    "열 이름과 숫자·단위·이상/이하 조건(예: `130학점 이상`)을 원문 그대로 표시하세요. "
+    "값이 명시된 칸을 절대 `미기재`로 바꾸거나 단위를 생략하지 마세요. "
     "여러 항목은 열 제목이 있는 마크다운 표로 보여 주세요. 총계와 세부 요건을 더하지 마세요. "
     "미기재는 0이나 면제가 아닙니다. 다른 행이나 표 밖 문구로 채우지 마세요. "
     "열 대응이 불명확하면 추측하지 말고 확인이 필요하다고 답하세요.\n"
@@ -416,7 +418,7 @@ class RagService:
             base_url=settings.ollama_base_url,
             client_kwargs={"timeout": timeout},
             reasoning=False,
-            temperature=0.2,
+            temperature=0.0,
             num_ctx=settings.llm_num_ctx,
         )
         self.expand_chain = QUERY_EXPANSION_PROMPT | expand_model | StrOutputParser()
