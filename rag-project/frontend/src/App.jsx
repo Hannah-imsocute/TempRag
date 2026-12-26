@@ -155,15 +155,17 @@ function Workspace({ user, onLogout }) {
   }
 
   // 질문을 전송하고 수신한 답변과 출처를 표시합니다.
-  async function sendQuestion(text, pdf = null) {
+  async function sendQuestion(text, attached = null) {
     const question = text.trim();
+    const attachedFiles = attached?.files ?? (attached?.file ? [attached.file] : []);
+    const hasFiles = attachedFiles.length > 0;
     if (!question || controllerRef.current || loading || deleting) return;
     const controller = new AbortController();
     const answerId = `answer-${Date.now()}`;
     controllerRef.current = controller;
     setError('');
     setIsStreaming(true);
-    setStatus(pdf ? '첨부 PDF를 읽고 있습니다...' : '질문을 보내고 있습니다...');
+    setStatus(hasFiles ? '첨부 문서를 읽고 있습니다...' : '질문을 보내고 있습니다...');
     const current = () => controllerRef.current === controller;
     const updateAnswer = (update) => {
       if (current()) setMessages((previous) => previous.map((message) =>
@@ -182,7 +184,8 @@ function Workspace({ user, onLogout }) {
           if (!current()) return;
           setDraft('');
           setAttachment(null);
-          const label = pdf ? `${pdf.compare ? '학교 규정과 비교' : 'PDF 자체 검토'} · ${pdf.file.name}\n` : '';
+          const names = attachedFiles.map((file) => file.name).join(', ');
+          const label = hasFiles ? `${attached.compare ? '학교 규정과 비교' : '첨부 문서 자체 검토'} · ${names}\n` : '';
           setMessages((previous) => [
             ...previous,
             { id: `question-${answerId}`, role: 'user', content: label + question },
@@ -198,7 +201,7 @@ function Workspace({ user, onLogout }) {
         onDelta(chunk) {
           updateAnswer((message) => ({ content: message.content + chunk }));
         },
-      }, controller.signal, pdf);
+      }, controller.signal, hasFiles ? attached : null);
     } catch (problem) {
       if (current() && problem.name === 'AbortError') {
         updateAnswer(() => ({ interrupted: true }));

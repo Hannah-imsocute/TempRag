@@ -3,18 +3,26 @@ import { createSseParser } from './sse';
 // 질문을 보내고 SSE 응답을 이벤트별로 전달합니다.
 export async function streamChat(conversationId, question, callbacks, signal, attachment) {
   const headers = { Accept: 'text/event-stream' };
+  const files = attachment?.files?.length
+    ? attachment.files
+    : attachment?.file
+      ? [attachment.file]
+      : [];
+  const hasAttachments = files.length > 0;
   let body;
-  if (attachment) {
+  if (hasAttachments) {
     body = new FormData();
     body.append('conversation_id', conversationId);
     body.append('question', question);
-    body.append('file', attachment.file);
+    for (const file of files) {
+      body.append('files', file);
+    }
     body.append('compare', String(attachment.compare));
   } else {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify({ conversation_id: conversationId, question });
   }
-  const response = await fetch(attachment ? '/api/chat/review' : '/api/chat/stream', {
+  const response = await fetch(hasAttachments ? '/api/chat/review' : '/api/chat/stream', {
     method: 'POST',
     headers, body,
     signal,

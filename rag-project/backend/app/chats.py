@@ -6,14 +6,20 @@ import logging
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
-from fastapi import APIRouter, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from app.auth import User
 from app.database import operation
 from app.schemas import ChatRequest
-from app.services.pdf_review import MAX_BYTES, extract_pdf
-from app.services.rag_service import EmbeddingError
+from app.services.attachment_parser import (
+    MAX_FILES,
+    MAX_OCR_PAGES,
+    MAX_TOTAL_BYTES,
+    prepare_attachment,
+)
+from app.services.pdf_review import MAX_BYTES
+from app.services.rag_service import EmbeddingError, VisionOcrError
 from app.sse import encode_sse
 
 router = APIRouter(prefix="/api/chat")
@@ -89,21 +95,48 @@ async def conversation(conversation_id: UUID, request: Request, user: User):
 
 
 @router.post("/review")
-async def review_pdf(
-    request: Request, user: User, file: UploadFile, conversation_id: UUID = Form(),
-    question: str = Form(min_length=1, max_length=3000), compare: bool = Form(False),
+async def review_documents(
+    request: Request,
+    user: User,
+    conversation_id: UUID = Form(),
+    question: str = Form(min_length=1, max_length=3000),
+    compare: bool = Form(False),
+    files: list[UploadFile] | None = File(default=None),
+    file: UploadFile | None = File(default=None),
 ):
     await owned_conversation(request.app.state.db, conversation_id, user["id"])
-    name = " ".join((file.filename or "").split())
-    if not name.lower().endswith(".pdf") or len(name) > 255:
-        raise HTTPException(422, "파일명이 255자 이하인 PDF를 선택해 주세요.")
-    try:
-        pages = await asyncio.to_thread(extract_pdf, await file.read(MAX_BYTES + 1))
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from error
+    uploads = [upload for upload in (*(files or []), *( [file] if file else [] )) if upload is not None]
+    if not uploads:
+        raise HTTPException(422, "검토할 파일을 1개 이상 첨부해 주세요.")
+    if len(uploads) > MAX_FILES:
+        raise HTTPException(422, f"파일은 한 번에 최대 {MAX_FILES}개까지 첨부할 수 있습니다.")
+
+    prepared = []
+    names: list[str] = []
+    total_bytes = 0
+    remaining_ocr = MAX_OCR_PAGES
+
+    for upload in uploads:
+        name = " ".join((upload.filename or "").split())
+        if not name or len(name) > 255:
+            raise HTTPException(422, "파일명이 255자 이하인 파일을 선택해 주세요.")
+        data = await upload.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise HTTPException(422, f"'{name}'은(는) 10MB 이하로 첨부해 주세요.")
+        total_bytes += len(data)
+        if total_bytes > MAX_TOTAL_BYTES:
+            raise HTTPException(422, "첨부 파일 총 크기는 25MB 이하여야 합니다.")
+        try:
+            item = await asyncio.to_thread(prepare_attachment, name, data, remaining_ocr)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        remaining_ocr -= len(item.ocr_tasks)
+        prepared.append(item)
+        names.append(name)
+
     body = ChatRequest(conversation_id=conversation_id, question=question)
-    mode = "학교 규정과 비교" if compare else "PDF 자체 검토"
-    return await chat_response(body, request, user, pages, compare, f"{mode} · {name}\n")
+    mode = "학교 규정과 비교" if compare else "첨부 문서 자체 검토"
+    return await chat_response(body, request, user, attachments=prepared, compare=compare, prefix=f"{mode} · {', '.join(names)}\n")
 
 
 # 질문을 접수하고 규정 기반 답변을 SSE로 반환합니다.
@@ -112,7 +145,7 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
     return await chat_response(body, request, user)
 
 
-async def chat_response(body, request, user, pages=None, compare=False, prefix=""):
+async def chat_response(body, request, user, attachments=None, compare=False, prefix=""):
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "질문을 입력해 주세요.")
@@ -183,8 +216,8 @@ async def chat_response(body, request, user, pages=None, compare=False, prefix="
                 saved = False
                 try:
                     responses = (
-                        state.rag.review(question, pages, compare, visible_chunks)
-                        if pages else state.rag.stream(question, history, visible_chunks)
+                        state.rag.review_attachments(question, attachments, compare, visible_chunks)
+                        if attachments else state.rag.stream(question, history, visible_chunks)
                     )
                     async with aclosing(responses):
                         async for event, data in responses:
@@ -208,7 +241,7 @@ async def chat_response(body, request, user, pages=None, compare=False, prefix="
                             )
         except asyncio.CancelledError:
             raise
-        except EmbeddingError as error:
+        except (EmbeddingError, VisionOcrError) as error:
             yield encode_sse("error", {"message": str(error)})
         except HTTPException as error:
             yield encode_sse("error", {"message": error.detail})

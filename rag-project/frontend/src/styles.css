@@ -779,8 +779,11 @@ button:disabled { cursor: default; opacity: .52; }
 .composer-bottom .composer-hint { margin-right: auto; }
 .pdf-review { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px;
   padding: 9px 12px; border-radius: 12px; background: var(--rail); font-size: .85rem; }
+.attachment-list { display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .pdf-filename { display: flex; align-items: center; gap: 7px; width: 100%; }
 .pdf-filename span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attachment-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); flex-shrink: 0; }
+.composer.dragging { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .pdf-review select { background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 5px; }
 .pdf-review small { color: var(--muted); }
 .pdf-error { color: var(--danger); font-size: .85rem; }

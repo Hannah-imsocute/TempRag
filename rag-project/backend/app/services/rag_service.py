@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 import logging
@@ -104,6 +105,19 @@ ANSWER_PROMPT = ChatPromptTemplate.from_messages([
 
 class EmbeddingError(RuntimeError):
     pass
+
+
+class VisionOcrError(RuntimeError):
+    pass
+
+
+OCR_PROMPT = (
+    "이 문서 이미지의 모든 텍스트, 숫자, 금액, 날짜, 조항을 빠짐없이 정확하게 한국어로 옮겨 적으세요.\n"
+    "- 추측하거나 내용을 지어내지 말고 이미지에 실제로 보이는 내용만 적으세요.\n"
+    "- 표가 있으면 첫 행을 열 제목으로 삼아 각 데이터 행을 `[표 행] 열제목1: 값1 | 열제목2: 값2` 형식으로 적고, 빈 칸은 `미기재`로 표시하세요.\n"
+    "- 흐려서 읽을 수 없는 글자는 `[판독불가]`로 적으세요.\n"
+    "- 인사나 설명 없이 추출한 문서 본문만 출력하세요."
+)
 
 
 # 최근 대화를 검색어 확장 프롬프트용 블록으로 정리합니다.
@@ -344,6 +358,46 @@ class RagService:
         self.expand_chain = QUERY_EXPANSION_PROMPT | expand_model | StrOutputParser()
         self.review_chain = REVIEW_PROMPT | chat_model | StrOutputParser()
         self.answer_chain = ANSWER_PROMPT | chat_model | StrOutputParser()
+        self._vision_timeout = timeout
+
+    # Ollama 비전 모델(gemma3 등)을 호출해 이미지·스캔 페이지의 텍스트와 표를 추출합니다.
+    async def ocr_image(self, image_bytes: bytes) -> str:
+        url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
+        payload = {
+            "model": self.settings.llm_model,
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": OCR_PROMPT,
+                    "images": [base64.b64encode(image_bytes).decode("ascii")],
+                }
+            ],
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": self.settings.llm_num_ctx,
+            },
+        }
+        timeout = getattr(self, "_vision_timeout", httpx.Timeout(240.0, connect=10.0))
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(url, json=payload)
+        except httpx.HTTPError as error:
+            raise VisionOcrError("Ollama 비전 OCR 요청에 실패했습니다. 서버 상태를 확인해 주세요.") from error
+
+        if response.status_code == 404:
+            raise VisionOcrError(f"Ollama에 모델 {self.settings.llm_model}이 준비되어 있지 않습니다.")
+        if response.status_code >= 400:
+            detail = response.text[:300]
+            if "support" in detail.lower() or "image" in detail.lower() or "vision" in detail.lower():
+                raise VisionOcrError(
+                    f"현재 LLM 모델({self.settings.llm_model})은 이미지 인식을 지원하지 않습니다. gemma3 등 비전 모델을 설정해 주세요."
+                )
+            raise VisionOcrError(f"이미지 인식 요청에 실패했습니다 (HTTP {response.status_code}).")
+
+        data = response.json()
+        content = str((data.get("message") or {}).get("content") or "").replace("\x00", "").strip()
+        return content
 
     # 질문에서 직접 항목과 상위·대안 개념 검색어를 함께 생성합니다.
     async def expand_queries(
@@ -443,6 +497,45 @@ class RagService:
             for index, chunk in enumerate(chunks, start=start)
         ]
 
+    # 다중 첨부(PDF·HWP·HWPX·DOCX·이미지)의 비전 OCR을 수행한 뒤 검토를 스트리밍합니다.
+    async def review_attachments(self, question, attachments, compare, visible_chunks):
+        from app.services.attachment_parser import MAX_OCR_PAGES, flatten_prepared_pages
+
+        total_ocr = sum(len(item.ocr_tasks) for item in attachments)
+        done_ocr = 0
+        for item in attachments:
+            for task in item.ocr_tasks:
+                done_ocr += 1
+                yield "status", {
+                    "message": f"이미지·스캔 문서 내용을 읽고 있습니다 ({done_ocr}/{total_ocr}) — {task.label}"
+                }
+                ocr_text = await self.ocr_image(task.image_bytes)
+                existing = item.pages[task.page_index].strip()
+                if ocr_text:
+                    item.pages[task.page_index] = f"{existing}\n{ocr_text}".strip() if existing else ocr_text
+
+        skipped_notices = [
+            f"{item.filename} ({', '.join(str(p) for p in item.skipped_ocr_pages)}쪽)"
+            for item in attachments if item.skipped_ocr_pages
+        ]
+        if skipped_notices:
+            yield "delta", {
+                "text": (
+                    f"스캔 OCR 상한({MAX_OCR_PAGES}쪽)을 초과해 제외된 페이지: "
+                    + ", ".join(skipped_notices)
+                    + "\n\n"
+                )
+            }
+
+        pages = flatten_prepared_pages(attachments)
+        if not any(text.strip() for text in pages):
+            yield "delta", {"text": "첨부 문서에서 읽을 수 있는 텍스트를 찾지 못했습니다. 해상도나 파일 내용을 확인해 주세요."}
+            yield "done", {}
+            return
+
+        async for event in self.review(question, pages, compare, visible_chunks):
+            yield event
+
     async def review(self, question, pages, compare, visible_chunks):
         budget = self.settings.max_context_chars
         parts = list(sections(pages, max(400, budget // 2 if compare else budget)))
@@ -451,7 +544,7 @@ class RagService:
         if skipped:
             yield "delta", {"text": "텍스트가 없어 검토에서 제외한 쪽: " + ", ".join(skipped) + "\n\n"}
         for index, part in enumerate(parts, 1):
-            yield "status", {"message": f"첨부 PDF 검토 중 ({index}/{len(parts)})"}
+            yield "status", {"message": f"첨부 문서 검토 중 ({index}/{len(parts)})"}
             if len(parts) > 1:
                 yield "delta", {"text": f"\n\n### 구간 {index}/{len(parts)}\n\n"}
             context = ""

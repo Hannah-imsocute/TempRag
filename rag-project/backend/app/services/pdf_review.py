@@ -94,13 +94,16 @@ def search_passages(text, limit=1200):
         text = text[cut:]
 
 
-def extract_pdf(data: bytes) -> list[str]:
+def extract_pdf(data: bytes, *, allow_blank: bool = False) -> list[str]:
     import json
     if len(data) > MAX_BYTES or not data.startswith(b"%PDF-"):
         raise ValueError("10MB 이하의 PDF 파일을 첨부해 주세요.")
+    cmd = [sys.executable, "-I", str(Path(__file__).resolve())]
+    if allow_blank:
+        cmd.append("--allow-blank")
     try:
         result = subprocess.run(
-            [sys.executable, "-I", str(Path(__file__).resolve())],
+            cmd,
             input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
         )
     except subprocess.TimeoutExpired:
@@ -113,7 +116,7 @@ def extract_pdf(data: bytes) -> list[str]:
     return output["pages"]
 
 
-def read_pages(data):
+def read_pages(data, allow_blank=False):
     from pypdf import PdfReader
     file = BytesIO(data)
     reader = PdfReader(file)
@@ -128,7 +131,7 @@ def read_pages(data):
         if total > MAX_CHARS:
             return {"error": "PDF를 추출 본문 5만 자 이하로 나눠 주세요."}
         pages.append(text)
-    if not any(pages):
+    if not allow_blank and not any(pages):
         return {"error": "텍스트가 없습니다. 스캔 PDF는 OCR 처리 후 첨부해 주세요."}
     return {"pages": pages}
 
@@ -160,4 +163,5 @@ if __name__ == "__main__":
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2,) * 2)
         resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
-    print(json.dumps(read_pages(sys.stdin.buffer.read())))
+    allow_blank = "--allow-blank" in sys.argv[1:]
+    print(json.dumps(read_pages(sys.stdin.buffer.read(), allow_blank=allow_blank)))
