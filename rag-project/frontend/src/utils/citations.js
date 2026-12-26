@@ -69,7 +69,7 @@ function extractTitleCandidates(title) {
 
   for (const item of [...candidates]) {
     const withoutCode = item.replace(/^\d+(?:-\d+)+\s+/, '').trim();
-    if (withoutCode !== item && withoutCode.length >= 5) {
+    if (withoutCode !== item && withoutCode.length >= 4) {
       candidates.add(withoutCode);
     }
     const withoutBracketPrefix = item.replace(/^\[[^\]]+\]\s+/, '').trim();
@@ -210,7 +210,7 @@ function replaceIndexCitations(nodes, indexToSource) {
       }
 
       const after = text.slice(match.index + matchedText.length);
-      // 바로 뒤에 같은 문서 링크가 괄호로 이어지는 경우([9] (학칙 13쪽)) 중복 치환을 피합니다.
+      // 바로 뒤에 같은 문서 링크가 이어지는 경우([[1]] 문서관리규정, [9] (학칙 13쪽)) 중복 치환을 피합니다.
       if (
         resolved.length === 1 &&
         nextDocId &&
@@ -218,6 +218,15 @@ function replaceIndexCitations(nodes, indexToSource) {
         nextDocId === resolved[0].documentId &&
         /^\s*\(?$/.test(after)
       ) {
+        // 고정 토큰 [[N]]이 바로 뒤 같은 문서 링크와 중복되면 원문 [[N]]과 공백을 깔끔하게 제거합니다.
+        if (isDoubleBracket) {
+          if (match.index > lastIndex) {
+            result.push({ type: 'text', value: text.slice(lastIndex, match.index) });
+          }
+          const trailingSpaces = after.match(/^\s+/)?.[0].length || 0;
+          lastIndex = match.index + matchedText.length + trailingSpaces;
+          matchedAny = true;
+        }
         continue;
       }
 

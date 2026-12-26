@@ -265,6 +265,34 @@ class VisionReviewPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("5,000원", captured_inputs[0]["context"])
         self.assertEqual(events[-1][0], "done")
 
+    async def test_review_expands_core_regulation_queries_when_chain_present(self):
+        rag = RagService.__new__(RagService)
+        rag.settings = Settings()
+
+        async def fake_expand(inputs):
+            return "1. 수업운영규정 출석인정 공결 사유 절차\n2. 문서관리규정 협조전 결재"
+
+        async def fake_astream(inputs):
+            yield "검토 결과 [[1]]"
+
+        rag.review_expand_chain = type("Expand", (), {"ainvoke": staticmethod(fake_expand)})()
+        rag.review_chain = type("Chain", (), {"astream": staticmethod(fake_astream)})()
+        rag.embed = AsyncMock(return_value=[[0.1], [0.2], [0.3]])
+        rag.weaviate = AsyncMock()
+        rag.weaviate.search.return_value = [
+            RetrievedChunk("출석인정 사유", "3-4-16 수업운영규정.pdf", "5", 0.1, uuid4())
+        ]
+
+        async def visible(chunks):
+            return chunks
+
+        events = [
+            item async for item in rag.review("검토해 줘", ["협조전 수업 결손 출석 인정 요청"], True, visible)
+        ]
+        embedded_queries = rag.embed.await_args.args[0]
+        self.assertTrue(any("수업운영규정 출석인정" in q for q in embedded_queries))
+        self.assertEqual(events[-1][0], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
