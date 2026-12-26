@@ -429,8 +429,25 @@ class AdvancedTableParserTests(unittest.TestCase):
              patch("app.services.rag_service.page_texts_with_flags", return_value=flagged), \
              patch("app.services.docling_parser.extract_specific_pdf_pages_docling", return_value={3: "3쪽 Docling 복구 표"}) as docling_mock:
             pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="test.pdf")
-        docling_mock.assert_called_once_with(b"%PDF-1.4", [3], filename="test.pdf")
+        docling_mock.assert_called_once_with(b"%PDF-1.4", [3], filename="test.pdf", fast=False)
         self.assertEqual(pages, ["1쪽 일반 본문", "2쪽 단순 표", "3쪽 Docling 복구 표"])
+
+        # 11~25쪽 복합 표는 자동으로 fast=True(TableFormer FAST) 모드로 전환되는지 검증
+        medium_flagged = [(f"{i}쪽 표", True) for i in range(1, 13)]
+        with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
+             patch("app.services.rag_service.page_texts_with_flags", return_value=medium_flagged), \
+             patch("app.services.docling_parser.extract_specific_pdf_pages_docling", return_value={}) as fast_mock:
+            extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="medium.pdf")
+        fast_mock.assert_called_once_with(b"%PDF-1.4", list(range(1, 13)), filename="medium.pdf", fast=True)
+
+        # 26쪽 초과 초대형 표 문서는 타임아웃 방지를 위해 Docling을 건너뛰고 pdfplumber 결과를 유지하는지 검증
+        giant_flagged = [(f"{i}쪽 결재표", True) for i in range(1, 31)]
+        with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
+             patch("app.services.rag_service.page_texts_with_flags", return_value=giant_flagged), \
+             patch("app.services.docling_parser.extract_specific_pdf_pages_docling") as skipped_mock:
+            giant_pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="giant.pdf")
+        skipped_mock.assert_not_called()
+        self.assertEqual(len(giant_pages), 30)
 
         with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
              patch("app.services.rag_service.page_texts_with_flags", return_value=flagged), \

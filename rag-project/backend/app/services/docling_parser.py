@@ -10,8 +10,11 @@ from app.services.pdf_review import ROW, format_rows_with_headers
 logger = logging.getLogger(__name__)
 
 _CONVERTER_LOCK = threading.Lock()
-_CONVERTER = None
+_CONVERTERS: dict[bool, object] = {}
 _MD_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+
+DOCLING_ACCURATE_MAX_PAGES = 10
+DOCLING_FAST_MAX_PAGES = 25
 
 
 def pdf_parser_mode() -> str:
@@ -39,14 +42,15 @@ def group_contiguous_pages(page_numbers: list[int]) -> list[tuple[int, int]]:
     return ranges
 
 
-def _get_converter():
-    """Docling DocumentConverter를 프로세스당 1회만 지연 초기화합니다(CPU, OCR 비활성, TableFormer ACCURATE)."""
-    global _CONVERTER
-    if _CONVERTER is not None:
-        return _CONVERTER
+def _get_converter(fast: bool = False):
+    """Docling DocumentConverter를 모드별(ACCURATE/FAST)로 1회만 지연 초기화합니다."""
+    cached = _CONVERTERS.get(fast)
+    if cached is not None:
+        return cached
     with _CONVERTER_LOCK:
-        if _CONVERTER is not None:
-            return _CONVERTER
+        cached = _CONVERTERS.get(fast)
+        if cached is not None:
+            return cached
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
         from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -54,15 +58,16 @@ def _get_converter():
         options = PdfPipelineOptions()
         options.do_ocr = False
         options.do_table_structure = True
-        options.table_structure_options.mode = TableFormerMode.ACCURATE
+        options.table_structure_options.mode = TableFormerMode.FAST if fast else TableFormerMode.ACCURATE
         options.table_structure_options.do_cell_matching = True
 
-        _CONVERTER = DocumentConverter(
+        converter = DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(pipeline_options=options),
             }
         )
-        return _CONVERTER
+        _CONVERTERS[fast] = converter
+        return converter
 
 
 def _parse_md_row(line: str) -> list[str]:
@@ -160,7 +165,7 @@ def extract_pdf_pages_docling(data: bytes, filename: str = "document.pdf") -> li
 
 
 def extract_specific_pdf_pages_docling(
-    data: bytes, page_numbers: list[int], filename: str = "document.pdf",
+    data: bytes, page_numbers: list[int], filename: str = "document.pdf", fast: bool = False,
 ) -> dict[int, str]:
     """복합 병합 표가 감지된 특정 1-based 페이지들만 Docling(page_range)으로 정밀 추출합니다."""
     ranges = group_contiguous_pages(page_numbers)
@@ -169,7 +174,7 @@ def extract_specific_pdf_pages_docling(
 
     from docling.datamodel.document import DocumentStream
 
-    converter = _get_converter()
+    converter = _get_converter(fast=fast)
     extracted: dict[int, str] = {}
     for start_page, end_page in ranges:
         stream = DocumentStream(name=filename, stream=BytesIO(data))

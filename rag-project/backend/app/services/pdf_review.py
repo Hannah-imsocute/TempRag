@@ -198,20 +198,13 @@ def _has_geometric_merged_cells(table) -> bool:
 
 
 def _rows_look_broken(rows: list[str]) -> bool:
-    """추출된 [표 행]에 임시 열 제목(1열:)이나 과도한 미기재(25% 이상, 2칸 이상)가 있는지 확인합니다."""
+    """추출된 [표 행]에 임시 열 제목(1열:)처럼 헤더 깨짐이 있는지 확인합니다.
+
+    결재 체크표(○)처럼 원래 빈칸이 많은 표의 오탐을 막기 위해 단순 '미기재' 비율은 제외합니다.
+    """
     if not rows:
         return False
-    if any(_FALLBACK_COL_RE.search(line[len(ROW):]) for line in rows if line.startswith(ROW)):
-        return True
-    total_cells = 0
-    missing_cells = 0
-    for line in rows:
-        if not line.startswith(ROW):
-            continue
-        cells = line[len(ROW):].split(" | ")
-        total_cells += len(cells)
-        missing_cells += sum(1 for cell in cells if cell.rstrip().endswith(": 미기재"))
-    return missing_cells >= 2 and total_cells > 0 and (missing_cells / total_cells) >= 0.25
+    return any(_FALLBACK_COL_RE.search(line[len(ROW):]) for line in rows if line.startswith(ROW))
 
 
 def _find_page_tables(page):

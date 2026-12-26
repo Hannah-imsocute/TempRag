@@ -349,6 +349,8 @@ def extract_pdf_pages_for_indexing(file: BinaryIO, filename: str = "document.pdf
         raise ValueError("Encrypted PDF")
 
     from app.services.docling_parser import (
+        DOCLING_ACCURATE_MAX_PAGES,
+        DOCLING_FAST_MAX_PAGES,
         extract_pdf_pages_docling,
         extract_specific_pdf_pages_docling,
         pdf_parser_mode,
@@ -377,10 +379,19 @@ def extract_pdf_pages_for_indexing(file: BinaryIO, filename: str = "document.pdf
     complex_pages = [idx + 1 for idx, (_, has_complex) in enumerate(flagged) if has_complex]
     if not complex_pages:
         return pages
+    if len(complex_pages) > DOCLING_FAST_MAX_PAGES:
+        logger.info(
+            "복합 표 페이지가 %d쪽으로 상한(%d쪽)을 초과해 pdfplumber 결과를 유지합니다(%s).",
+            len(complex_pages), DOCLING_FAST_MAX_PAGES, filename,
+        )
+        return pages
 
+    use_fast = len(complex_pages) > DOCLING_ACCURATE_MAX_PAGES
     try:
         file.seek(0)
-        refined = extract_specific_pdf_pages_docling(file.read(), complex_pages, filename=filename)
+        refined = extract_specific_pdf_pages_docling(
+            file.read(), complex_pages, filename=filename, fast=use_fast,
+        )
         for page_no, text in refined.items():
             if 1 <= page_no <= len(pages) and text.strip():
                 pages[page_no - 1] = text
