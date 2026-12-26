@@ -293,26 +293,31 @@ class VisionReviewPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("수업운영규정 출석인정" in q for q in embedded_queries))
         self.assertEqual(events[-1][0], "done")
 
-    async def test_read_pdf_chunks_with_vision_only_ocrs_blank_or_table_pages(self):
+    async def test_read_pdf_chunks_with_vision_only_ocrs_blank_or_broken_table_pages(self):
         rag = RagService.__new__(RagService)
         rag.settings = Settings()
-        rag.ocr_image = AsyncMock(side_effect=["[표 행] 과정: 4년제 | 총학점: 130학점", "스캔 3쪽 본문"])
+        rag.ocr_image = AsyncMock(side_effect=["[표 행] 구분: 제1호 | 식비: 25,000원", "스캔 4쪽 본문"])
 
-        fake_pages = ["일반 텍스트 1쪽 내용입니다 충분히 깁니다.", "[표 행] 1열: 깨진표", ""]
+        fake_pages = [
+            "일반 텍스트 1쪽 내용입니다 충분히 깁니다.",
+            "[표 행] 등급: A+ | 취득점수: 95점 이상 | 평점: 4.50",  # 정상 표 -> 비전 OCR 건너뜀!
+            "[표 행] 1열: 미기재 | 일비: 20,000원 | 식비: 미기재",  # 깨진 헤더 + 미기재 -> 선별!
+            "",  # 스캔 빈 페이지 -> 선별!
+        ]
         fake_splitter = type("Splitter", (), {"split_text": staticmethod(lambda text: [text] if text else [])})()
         with patch("app.services.rag_service.PdfReader") as reader_cls, \
              patch("app.services.rag_service.PDF_SPLITTER", fake_splitter), \
              patch("app.services.rag_service.page_texts", return_value=iter(fake_pages)), \
-             patch("app.services.attachment_parser.render_pdf_pages_to_png", return_value={1: b"P2", 2: b"P3"}) as render_mock:
+             patch("app.services.attachment_parser.render_pdf_pages_to_png", return_value={2: b"P3", 3: b"P4"}) as render_mock:
             reader_cls.return_value.is_encrypted = False
             chunks = await rag.read_pdf_chunks_with_vision(b"%PDF-1.4 fake")
 
-        render_mock.assert_called_once_with(b"%PDF-1.4 fake", [1, 2])
+        render_mock.assert_called_once_with(b"%PDF-1.4 fake", [2, 3])
         self.assertEqual(rag.ocr_image.await_count, 2)
         joined = "\n".join(text for _, text in chunks)
-        self.assertIn("일반 텍스트 1쪽", joined)
-        self.assertIn("과정: 4년제 | 총학점: 130학점", joined)
-        self.assertIn("스캔 3쪽 본문", joined)
+        self.assertIn("등급: A+ | 취득점수: 95점 이상", joined)
+        self.assertIn("구분: 제1호 | 식비: 25,000원", joined)
+        self.assertIn("스캔 4쪽 본문", joined)
 
 
 class AdvancedTableParserTests(unittest.TestCase):
@@ -378,6 +383,44 @@ class AdvancedTableParserTests(unittest.TestCase):
         self.assertEqual(resolved[2][0], "전문학사")
         # col2 of row 2 had its own bordered box -> stays empty (becomes "미기재" in format_rows)
         self.assertEqual(resolved[2][2], "")
+
+    def test_docling_markdown_tables_convert_to_structured_rows_and_strip_image_comments(self):
+        from app.services.docling_parser import markdown_tables_to_rows
+
+        md = "\n".join([
+            "## 별표 7 국내여비 지급 기준",
+            "<!-- image -->",
+            "| 구분 | 철도운임 | 일비(1일당) | 식비(1일당) |",
+            "| --- | --- | --- | --- |",
+            "| 제1호 | KTX 일반실 | 20,000원 | 25,000원 |",
+            "| 제2호 | KTX 일반실 | 20,000원 | 20,000원 |",
+        ])
+        text, headers = markdown_tables_to_rows(md)
+        self.assertNotIn("<!-- image -->", text)
+        self.assertEqual(headers, ["구분", "철도운임", "일비(1일당)", "식비(1일당)"])
+        self.assertIn(
+            "[표 행] 구분: 제1호 | 철도운임: KTX 일반실 | 일비(1일당): 20,000원 | 식비(1일당): 25,000원",
+            text,
+        )
+        self.assertIn(
+            "[표 행] 구분: 제2호 | 철도운임: KTX 일반실 | 일비(1일당): 20,000원 | 식비(1일당): 20,000원",
+            text,
+        )
+
+    def test_extract_pdf_pages_for_indexing_prefers_docling_and_falls_back(self):
+        from app.services.rag_service import extract_pdf_pages_for_indexing
+
+        fake_reader = type("Reader", (), {"is_encrypted": False})()
+        with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
+             patch("app.services.docling_parser.extract_pdf_pages_docling", return_value=["Docling 1쪽 표"]):
+            pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="test.pdf")
+        self.assertEqual(pages, ["Docling 1쪽 표"])
+
+        with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
+             patch("app.services.docling_parser.extract_pdf_pages_docling", side_effect=RuntimeError("boom")), \
+             patch("app.services.rag_service.page_texts", return_value=iter(["pdfplumber 폴백"])):
+            pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="test.pdf")
+        self.assertEqual(pages, ["pdfplumber 폴백"])
 
 
 if __name__ == "__main__":

@@ -25,11 +25,16 @@ services:
       WEAVIATE_GRPC_HOST: weaviate
       WEAVIATE_GRPC_PORT: "50051"
       WEAVIATE_COLLECTION: "${WEAVIATE_COLLECTION:-SnowflakeArcticEmbed2}"
+      PDF_PARSER: "${PDF_PARSER:-docling}"
     volumes:
       - ./uploads:/app/uploads
+      - docling-cache:/root/.cache/huggingface
     networks:
       - db-connect
     restart: unless-stopped
+
+volumes:
+  docling-cache:
 
 networks:
   db-connect:

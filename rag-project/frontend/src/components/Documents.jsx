@@ -413,7 +413,7 @@ export default function Documents() {
           </p>
         </div>
         <div className="explorer-head-actions">
-          <label className="vision-toggle" title="표가 많거나 스캔된 PDF 페이지를 gemma3 비전으로 보조 추출합니다(속도 느림)">
+          <label className="vision-toggle" title="스캔 페이지나 병합이 깨진 표 페이지(최대 5쪽)만 선별해 gemma3 비전으로 보조 추출합니다">
             <input
               type="checkbox"
               checked={useVision}
@@ -679,7 +679,7 @@ export default function Documents() {
                                 className="explorer-file-reindex"
                                 disabled={busy || doc.status !== 'ready'}
                                 aria-label={`${doc.filename} 재색인`}
-                                title={useVision ? '표 비전(OCR) 보조 포함 재색인' : '최신 표 파서로 재색인'}
+                                title={useVision ? 'Docling + 표 비전(OCR) 보조 재색인' : 'Docling 표 파서로 재색인'}
                                 onClick={() => reindexDocument(doc)}
                               >
                                 <RefreshCw size={14} />

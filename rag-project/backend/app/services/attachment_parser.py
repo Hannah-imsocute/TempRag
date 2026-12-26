@@ -471,6 +471,17 @@ def prepare_attachment(filename: str, data: bytes, remaining_ocr_budget: int = M
 
     if ext == ".pdf":
         pages = extract_pdf(data, allow_blank=True)
+        # 15쪽 이하 PDF는 Docling(TableFormer)으로 복합 표를 우선 재추출합니다(미설치/실패 시 pdfplumber 결과 유지).
+        if len(pages) <= 15:
+            from app.services.docling_parser import extract_pdf_pages_docling, is_docling_enabled
+
+            if is_docling_enabled():
+                try:
+                    docling_pages = extract_pdf_pages_docling(data, filename=filename)
+                    if len(docling_pages) == len(pages) and any(p.strip() for p in docling_pages):
+                        pages = docling_pages
+                except Exception:
+                    pass
         blank_indices = [
             idx for idx, text in enumerate(pages)
             if len(text.strip()) < MIN_TEXT_CHARS_FOR_NON_SCAN

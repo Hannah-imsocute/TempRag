@@ -193,9 +193,9 @@ async def upload_pdf(
         if use_vision:
             raw_bytes = await file.read()
             await file.seek(0)
-            chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes)
+            chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes, filename=name)
         else:
-            chunks = await run_in_threadpool(read_pdf_chunks, file.file)
+            chunks = await run_in_threadpool(read_pdf_chunks, file.file, name)
     except (PyPdfError, ValueError) as error:
         raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error
     if not chunks:
@@ -306,11 +306,11 @@ async def reindex_pdf(
         try:
             if use_vision:
                 raw_bytes = await run_in_threadpool(path.read_bytes)
-                chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes)
+                chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes, filename=name)
             else:
                 def _read_from_disk():
                     with path.open("rb") as fp:
-                        return read_pdf_chunks(fp)
+                        return read_pdf_chunks(fp, filename=name)
                 chunks = await run_in_threadpool(_read_from_disk)
         except (PyPdfError, ValueError) as error:
             raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error

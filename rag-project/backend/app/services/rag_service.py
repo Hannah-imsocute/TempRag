@@ -337,13 +337,35 @@ def split_page(text):
         yield from PDF_SPLITTER.split_text(" ".join(" ".join(prose).split()))
 
 
-# PDF에서 페이지별 텍스트 청크를 추출합니다.
-def read_pdf_chunks(file: BinaryIO) -> list[tuple[int, str]]:
+# PDF에서 페이지별 텍스트 목록을 추출합니다(Docling 우선, 미설치/실패 시 pdfplumber 폴백).
+def extract_pdf_pages_for_indexing(file: BinaryIO, filename: str = "document.pdf") -> list[str]:
+    file.seek(0)
     reader = PdfReader(file)
     if reader.is_encrypted:
         raise ValueError("Encrypted PDF")
+
+    from app.services.docling_parser import extract_pdf_pages_docling, is_docling_enabled
+
+    if is_docling_enabled():
+        try:
+            file.seek(0)
+            data = file.read()
+            pages = extract_pdf_pages_docling(data, filename=filename)
+            if any(p.strip() for p in pages):
+                return pages
+        except ImportError:
+            pass
+        except Exception:
+            logger.warning("Docling PDF 추출 실패(%s) — pdfplumber로 폴백합니다.", filename, exc_info=True)
+
+    file.seek(0)
+    return list(page_texts(reader, file))
+
+
+# PDF에서 페이지별 텍스트 청크를 추출합니다.
+def read_pdf_chunks(file: BinaryIO, filename: str = "document.pdf") -> list[tuple[int, str]]:
     chunks = []
-    for page_number, text in enumerate(page_texts(reader, file), start=1):
+    for page_number, text in enumerate(extract_pdf_pages_for_indexing(file, filename=filename), start=1):
         chunks.extend((page_number, chunk) for chunk in split_page(text))
     return chunks
 
@@ -392,6 +414,39 @@ REVIEW_PROMPT = ChatPromptTemplate.from_messages([
         "<사용자 질문>\n{question}\n</사용자 질문>",
     ),
 ])
+
+
+_FALLBACK_COL_RE = re.compile(r"(?:^|\|\s*)\d+열\s*:")
+
+
+# 페이지 텍스트에서 스캔(빈 페이지) 또는 병합 깨짐이 의심되는 표 페이지의 우선순위 점수를 계산합니다.
+def vision_table_priority(text: str) -> tuple[int, float] | None:
+    from app.services.attachment_parser import MIN_TEXT_CHARS_FOR_NON_SCAN
+
+    stripped = text.strip()
+    if len(stripped) < MIN_TEXT_CHARS_FOR_NON_SCAN:
+        return (2, 1.0)  # 최우선: 텍스트 없는 스캔 페이지
+    if ROW not in stripped:
+        return None
+    table_lines = [line for line in stripped.splitlines() if line.startswith(ROW)]
+    if not table_lines:
+        return None
+
+    has_fallback_header = any(_FALLBACK_COL_RE.search(line[len(ROW):]) for line in table_lines)
+    total_cells = 0
+    missing_cells = 0
+    for line in table_lines:
+        cells = line[len(ROW):].split(" | ")
+        total_cells += len(cells)
+        missing_cells += sum(1 for cell in cells if cell.rstrip().endswith(": 미기재"))
+    missing_ratio = (missing_cells / total_cells) if total_cells else 0.0
+
+    # 열 이름이 '1열:'처럼 깨졌거나, 표 셀의 25% 이상(최소 2칸)이 '미기재'로 비어 있는 복합 표만 선별합니다.
+    if has_fallback_header:
+        return (1, 1.0 + missing_ratio)
+    if missing_cells >= 2 and missing_ratio >= 0.25:
+        return (1, missing_ratio)
+    return None
 
 
 class RagService:
@@ -531,25 +586,21 @@ class RagService:
             )
         await self.weaviate.store_pdf(document_id, name, embedded, category=category)
 
-    # 표가 포함되거나 텍스트가 빈(스캔) PDF 페이지만 비전 모델로 보조 추출해 청크를 만듭니다.
+    # 스캔 페이지 또는 병합 깨짐이 의심되는 표 페이지(최대 5쪽)만 선별해 비전 모델로 보조 추출합니다.
     async def read_pdf_chunks_with_vision(
-        self, data: bytes, max_vision_pages: int = 20,
+        self, data: bytes, filename: str = "document.pdf", max_vision_pages: int = 5,
     ) -> list[tuple[int, str]]:
         from io import BytesIO
-        from app.services.attachment_parser import MIN_TEXT_CHARS_FOR_NON_SCAN, render_pdf_pages_to_png
+        from app.services.attachment_parser import render_pdf_pages_to_png
 
-        def _extract_pages() -> list[str]:
-            buf = BytesIO(data)
-            reader = PdfReader(buf)
-            if reader.is_encrypted:
-                raise ValueError("Encrypted PDF")
-            return list(page_texts(reader, buf))
-
-        pages = await asyncio.to_thread(_extract_pages)
-        vision_indices = [
-            idx for idx, text in enumerate(pages)
-            if len(text.strip()) < MIN_TEXT_CHARS_FOR_NON_SCAN or ROW in text
-        ][:max_vision_pages]
+        pages = await asyncio.to_thread(extract_pdf_pages_for_indexing, BytesIO(data), filename)
+        scored: list[tuple[tuple[int, float], int]] = []
+        for idx, text in enumerate(pages):
+            priority = vision_table_priority(text)
+            if priority is not None:
+                scored.append((priority, idx))
+        scored.sort(key=lambda item: (-item[0][0], -item[0][1], item[1]))
+        vision_indices = sorted(idx for _, idx in scored[:max_vision_pages])
 
         if vision_indices:
             rendered = await asyncio.to_thread(render_pdf_pages_to_png, data, vision_indices)
