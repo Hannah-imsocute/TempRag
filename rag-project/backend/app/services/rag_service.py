@@ -15,7 +15,7 @@ from langchain_text_splitters import CharacterTextSplitter
 from ollama import ResponseError
 from pypdf import PdfReader
 
-from app.services.pdf_review import ROW, page_texts, safe_cut, search_passages, sections
+from app.services.pdf_review import ROW, page_texts, page_texts_with_flags, safe_cut, search_passages, sections
 from app.categories import DEFAULT_CATEGORY
 from app.config import Settings
 from app.schemas import RetrievedChunk
@@ -340,29 +340,58 @@ def split_page(text):
         yield from PDF_SPLITTER.split_text(" ".join(" ".join(prose).split()))
 
 
-# PDF에서 페이지별 텍스트 목록을 추출합니다(Docling 우선, 미설치/실패 시 pdfplumber 폴백).
+# PDF에서 페이지별 텍스트 목록을 추출합니다.
+# 기본(하이브리드): pdfplumber로 전체를 빠르게 추출한 뒤 기하학적 병합 셀·깨진 표가 감지된 페이지만 Docling으로 정밀 복구합니다.
 def extract_pdf_pages_for_indexing(file: BinaryIO, filename: str = "document.pdf") -> list[str]:
     file.seek(0)
     reader = PdfReader(file)
     if reader.is_encrypted:
         raise ValueError("Encrypted PDF")
 
-    from app.services.docling_parser import extract_pdf_pages_docling, is_docling_enabled
+    from app.services.docling_parser import (
+        extract_pdf_pages_docling,
+        extract_specific_pdf_pages_docling,
+        pdf_parser_mode,
+    )
 
-    if is_docling_enabled():
+    mode = pdf_parser_mode()
+    if mode == "docling_all":
         try:
             file.seek(0)
-            data = file.read()
-            pages = extract_pdf_pages_docling(data, filename=filename)
+            pages = extract_pdf_pages_docling(file.read(), filename=filename)
             if any(p.strip() for p in pages):
                 return pages
         except ImportError:
             pass
         except Exception:
-            logger.warning("Docling PDF 추출 실패(%s) — pdfplumber로 폴백합니다.", filename, exc_info=True)
+            logger.warning("Docling 전체 PDF 추출 실패(%s) — pdfplumber로 폴백합니다.", filename, exc_info=True)
+        file.seek(0)
+        return list(page_texts(reader, file))
 
     file.seek(0)
-    return list(page_texts(reader, file))
+    flagged = page_texts_with_flags(reader, file)
+    pages = [text for text, _ in flagged]
+    if mode == "pdfplumber":
+        return pages
+
+    complex_pages = [idx + 1 for idx, (_, has_complex) in enumerate(flagged) if has_complex]
+    if not complex_pages:
+        return pages
+
+    try:
+        file.seek(0)
+        refined = extract_specific_pdf_pages_docling(file.read(), complex_pages, filename=filename)
+        for page_no, text in refined.items():
+            if 1 <= page_no <= len(pages) and text.strip():
+                pages[page_no - 1] = text
+    except ImportError:
+        pass
+    except Exception:
+        logger.warning(
+            "Docling 복합 표 페이지(%s: %s) 보강 실패 — pdfplumber 결과를 유지합니다.",
+            filename, complex_pages, exc_info=True,
+        )
+    return pages
 
 
 # PDF에서 페이지별 텍스트 청크를 추출합니다.

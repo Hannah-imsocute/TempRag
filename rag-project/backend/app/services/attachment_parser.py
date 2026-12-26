@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-from app.services.pdf_review import MAX_BYTES, MAX_CHARS, extract_pdf, format_rows
+from app.services.pdf_review import MAX_BYTES, MAX_CHARS, extract_pdf, extract_pdf_with_complex_pages, format_rows
 
 MAX_FILES = 5
 MAX_TOTAL_BYTES = 25 * 1024 * 1024
@@ -470,16 +470,17 @@ def prepare_attachment(filename: str, data: bytes, remaining_ocr_budget: int = M
         )
 
     if ext == ".pdf":
-        pages = extract_pdf(data, allow_blank=True)
-        # 15쪽 이하 PDF는 Docling(TableFormer)으로 복합 표를 우선 재추출합니다(미설치/실패 시 pdfplumber 결과 유지).
-        if len(pages) <= 15:
-            from app.services.docling_parser import extract_pdf_pages_docling, is_docling_enabled
+        pages, complex_pages = extract_pdf_with_complex_pages(data, allow_blank=True)
+        # 기하학적 병합 셀·복합 표가 감지된 페이지(최대 10쪽)만 Docling(page_range)으로 정밀 보강합니다.
+        if complex_pages:
+            from app.services.docling_parser import extract_specific_pdf_pages_docling, is_docling_enabled
 
             if is_docling_enabled():
                 try:
-                    docling_pages = extract_pdf_pages_docling(data, filename=filename)
-                    if len(docling_pages) == len(pages) and any(p.strip() for p in docling_pages):
-                        pages = docling_pages
+                    refined = extract_specific_pdf_pages_docling(data, complex_pages[:10], filename=filename)
+                    for page_no, text in refined.items():
+                        if 1 <= page_no <= len(pages) and text.strip():
+                            pages[page_no - 1] = text
                 except Exception:
                     pass
         blank_indices = [

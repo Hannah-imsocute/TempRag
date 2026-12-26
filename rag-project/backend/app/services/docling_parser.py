@@ -14,8 +14,29 @@ _CONVERTER = None
 _MD_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 
 
+def pdf_parser_mode() -> str:
+    return os.getenv("PDF_PARSER", "docling").strip().lower()
+
+
 def is_docling_enabled() -> bool:
-    return os.getenv("PDF_PARSER", "docling").strip().lower() != "pdfplumber"
+    return pdf_parser_mode() != "pdfplumber"
+
+
+def group_contiguous_pages(page_numbers: list[int]) -> list[tuple[int, int]]:
+    """정렬된 1-based 페이지 번호 목록을 연속 구간 (start, end) 리스트로 묶습니다."""
+    unique = sorted({p for p in page_numbers if p >= 1})
+    if not unique:
+        return []
+    ranges: list[tuple[int, int]] = []
+    start = prev = unique[0]
+    for p in unique[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            ranges.append((start, prev))
+            start = prev = p
+    ranges.append((start, prev))
+    return ranges
 
 
 def _get_converter():
@@ -136,3 +157,40 @@ def extract_pdf_pages_docling(data: bytes, filename: str = "document.pdf") -> li
         prev_headers = next_headers
         pages.append(text)
     return pages
+
+
+def extract_specific_pdf_pages_docling(
+    data: bytes, page_numbers: list[int], filename: str = "document.pdf",
+) -> dict[int, str]:
+    """복합 병합 표가 감지된 특정 1-based 페이지들만 Docling(page_range)으로 정밀 추출합니다."""
+    ranges = group_contiguous_pages(page_numbers)
+    if not ranges:
+        return {}
+
+    from docling.datamodel.document import DocumentStream
+
+    converter = _get_converter()
+    extracted: dict[int, str] = {}
+    for start_page, end_page in ranges:
+        stream = DocumentStream(name=filename, stream=BytesIO(data))
+        result = converter.convert(stream, page_range=(start_page, end_page))
+        doc = result.document
+        doc_pages = sorted(doc.pages.keys()) if getattr(doc, "pages", None) else []
+        prev_headers: list[str] | None = None
+
+        for offset, orig_page in enumerate(range(start_page, end_page + 1)):
+            if orig_page in doc_pages:
+                target_no = orig_page
+            elif offset < len(doc_pages):
+                target_no = doc_pages[offset]
+            else:
+                continue
+            try:
+                page_md = doc.export_to_markdown(page_no=target_no)
+            except Exception:
+                page_md = ""
+            text, next_headers = markdown_tables_to_rows(page_md, prev_headers=prev_headers)
+            prev_headers = next_headers
+            if text:
+                extracted[orig_page] = text
+    return extracted

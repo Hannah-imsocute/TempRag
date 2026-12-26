@@ -212,7 +212,7 @@ class AttachmentParserTests(unittest.TestCase):
         self.assertEqual(item.ocr_tasks[0].image_bytes, b"PNGDATA")
 
     def test_prepare_scanned_pdf_queues_ocr_for_blank_pages_and_respects_budget(self):
-        with patch("app.services.attachment_parser.extract_pdf", return_value=["정상 텍스트가 충분한 1쪽 내용입니다.", "", ""]), \
+        with patch("app.services.attachment_parser.extract_pdf_with_complex_pages", return_value=(["정상 텍스트가 충분한 1쪽 내용입니다.", "", ""], [])), \
              patch("app.services.attachment_parser.render_pdf_pages_to_png", return_value={1: b"PAGE2_PNG"}) as render_mock:
             item = prepare_attachment("스캔기안.pdf", b"%PDF-1.4 fake", remaining_ocr_budget=1)
         render_mock.assert_called_once_with(b"%PDF-1.4 fake", [1])
@@ -307,7 +307,7 @@ class VisionReviewPipelineTests(unittest.IsolatedAsyncioTestCase):
         fake_splitter = type("Splitter", (), {"split_text": staticmethod(lambda text: [text] if text else [])})()
         with patch("app.services.rag_service.PdfReader") as reader_cls, \
              patch("app.services.rag_service.PDF_SPLITTER", fake_splitter), \
-             patch("app.services.rag_service.page_texts", return_value=iter(fake_pages)), \
+             patch("app.services.rag_service.page_texts_with_flags", return_value=[(p, False) for p in fake_pages]), \
              patch("app.services.attachment_parser.render_pdf_pages_to_png", return_value={2: b"P3", 3: b"P4"}) as render_mock:
             reader_cls.return_value.is_encrypted = False
             chunks = await rag.read_pdf_chunks_with_vision(b"%PDF-1.4 fake")
@@ -407,20 +407,36 @@ class AdvancedTableParserTests(unittest.TestCase):
             text,
         )
 
-    def test_extract_pdf_pages_for_indexing_prefers_docling_and_falls_back(self):
+    def test_extract_pdf_pages_for_indexing_refines_only_complex_merged_pages(self):
+        from app.services.docling_parser import group_contiguous_pages
+        from app.services.pdf_review import _has_geometric_merged_cells
         from app.services.rag_service import extract_pdf_pages_for_indexing
 
+        self.assertEqual(group_contiguous_pages([31, 32, 33, 39]), [(31, 33), (39, 39)])
+
+        class _Row:
+            def __init__(self, cells):
+                self.cells = cells
+
+        simple_tbl = type("T", (), {"rows": [_Row([(0, 0, 10, 10), (10, 0, 20, 10)])]})()
+        merged_tbl = type("T", (), {"rows": [_Row([(0, 0, 10, 10), None])]})()
+        self.assertFalse(_has_geometric_merged_cells(simple_tbl))
+        self.assertTrue(_has_geometric_merged_cells(merged_tbl))
+
         fake_reader = type("Reader", (), {"is_encrypted": False})()
+        flagged = [("1쪽 일반 본문", False), ("2쪽 단순 표", False), ("3쪽 병합 별표(깨짐)", True)]
         with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
-             patch("app.services.docling_parser.extract_pdf_pages_docling", return_value=["Docling 1쪽 표"]):
+             patch("app.services.rag_service.page_texts_with_flags", return_value=flagged), \
+             patch("app.services.docling_parser.extract_specific_pdf_pages_docling", return_value={3: "3쪽 Docling 복구 표"}) as docling_mock:
             pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="test.pdf")
-        self.assertEqual(pages, ["Docling 1쪽 표"])
+        docling_mock.assert_called_once_with(b"%PDF-1.4", [3], filename="test.pdf")
+        self.assertEqual(pages, ["1쪽 일반 본문", "2쪽 단순 표", "3쪽 Docling 복구 표"])
 
         with patch("app.services.rag_service.PdfReader", return_value=fake_reader), \
-             patch("app.services.docling_parser.extract_pdf_pages_docling", side_effect=RuntimeError("boom")), \
-             patch("app.services.rag_service.page_texts", return_value=iter(["pdfplumber 폴백"])):
+             patch("app.services.rag_service.page_texts_with_flags", return_value=flagged), \
+             patch("app.services.docling_parser.extract_specific_pdf_pages_docling", side_effect=RuntimeError("boom")):
             pages = extract_pdf_pages_for_indexing(BytesIO(b"%PDF-1.4"), filename="test.pdf")
-        self.assertEqual(pages, ["pdfplumber 폴백"])
+        self.assertEqual(pages, ["1쪽 일반 본문", "2쪽 단순 표", "3쪽 병합 별표(깨짐)"])
 
 
 if __name__ == "__main__":

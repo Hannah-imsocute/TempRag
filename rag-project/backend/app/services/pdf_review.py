@@ -185,10 +185,39 @@ def format_rows(matrix):
     return rows
 
 
+# 열 제목이 '1열:'처럼 임시 번호로 깨진 경우 감지합니다.
+_FALLBACK_COL_RE = re.compile(r"(?:^|\|\s*)\d+열\s*:")
+
+
+def _has_geometric_merged_cells(table) -> bool:
+    """pdfplumber Table의 실제 셀 박스 좌표에 병합 셀(None)이 존재하는지 판별합니다."""
+    rows_obj = getattr(table, "rows", None)
+    if not rows_obj:
+        return False
+    return any(cell is None for row_obj in rows_obj for cell in row_obj.cells)
+
+
+def _rows_look_broken(rows: list[str]) -> bool:
+    """추출된 [표 행]에 임시 열 제목(1열:)이나 과도한 미기재(25% 이상, 2칸 이상)가 있는지 확인합니다."""
+    if not rows:
+        return False
+    if any(_FALLBACK_COL_RE.search(line[len(ROW):]) for line in rows if line.startswith(ROW)):
+        return True
+    total_cells = 0
+    missing_cells = 0
+    for line in rows:
+        if not line.startswith(ROW):
+            continue
+        cells = line[len(ROW):].split(" | ")
+        total_cells += len(cells)
+        missing_cells += sum(1 for cell in cells if cell.rstrip().endswith(": 미기재"))
+    return missing_cells >= 2 and total_cells > 0 and (missing_cells / total_cells) >= 0.25
+
+
 def _find_page_tables(page):
     tables = page.find_tables()
     if tables:
-        return tables
+        return tables, False
     # 세로선이 생략된 관공서/대학 규정 표를 위해 가로선 기반 보조 탐지를 시도합니다.
     try:
         candidates = page.find_tables(table_settings={
@@ -197,33 +226,47 @@ def _find_page_tables(page):
             "min_words_vertical": 3,
         })
     except Exception:
-        return []
+        return [], False
     valid = []
     for tbl in candidates:
         extracted = tbl.extract()
         if extracted and len(extracted) >= 2 and 2 <= len(extracted[0]) <= 12:
             valid.append(tbl)
-    return valid
+    return valid, bool(valid)
 
 
-def layout_text(page, prev_headers: list[str] | None = None, return_headers: bool = False):
+def layout_text(
+    page,
+    prev_headers: list[str] | None = None,
+    return_headers: bool = False,
+    return_complex: bool = False,
+):
     from pdfplumber.utils import extract_text
-    raw_tables = _find_page_tables(page)
+    raw_tables, used_borderless = _find_page_tables(page)
     if not raw_tables:
+        if return_complex:
+            return None, None, False
         return (None, None) if return_headers else None
 
     tables = []
     last_headers = None
+    has_complex_table = used_borderless
     for idx, table in enumerate(raw_tables):
+        if _has_geometric_merged_cells(table):
+            has_complex_table = True
         matrix = _extract_table_with_rowspans(table)
         # 페이지 첫 번째 표에만 직전 페이지 헤더 계승을 허용합니다.
         use_inherited = prev_headers if idx == 0 else None
         rows, headers = format_rows_with_headers(matrix, inherited_headers=use_inherited)
         if rows:
+            if _rows_look_broken(rows):
+                has_complex_table = True
             tables.append((table.bbox, rows))
             if headers:
                 last_headers = headers
     if not tables:
+        if return_complex:
+            return None, None, False
         return (None, None) if return_headers else None
 
     # Emit each table once, with the surrounding article and footer outside the grid.
@@ -241,12 +284,16 @@ def layout_text(page, prev_headers: list[str] | None = None, return_headers: boo
         if i < len(tables):
             blocks.extend(tables[i][1])
     joined = "\n".join(blocks)
+    if return_complex:
+        return joined, last_headers, has_complex_table
     return (joined, last_headers) if return_headers else joined
 
 
-def page_texts(reader, file):
+def page_texts_with_flags(reader, file) -> list[tuple[str, bool]]:
+    """페이지별 (추출 텍스트, 복합 병합 표 존재 여부) 목록을 반환합니다."""
     import pdfplumber
     from contextlib import ExitStack
+    results: list[tuple[str, bool]] = []
     with ExitStack() as stack:
         try:
             file.seek(0)
@@ -257,10 +304,11 @@ def page_texts(reader, file):
         for i, page in enumerate(reader.pages):
             text = None
             next_headers = None
+            has_complex = False
             if i < len(layouts):
                 try:
-                    text, next_headers = layout_text(
-                        layouts[i], prev_headers=prev_headers, return_headers=True,
+                    text, next_headers, has_complex = layout_text(
+                        layouts[i], prev_headers=prev_headers, return_complex=True,
                     )
                 except Exception:
                     # Some PDFs are readable only by pypdf.
@@ -268,7 +316,14 @@ def page_texts(reader, file):
                 finally:
                     layouts[i].close()
             prev_headers = next_headers
-            yield (text or page.extract_text() or "").replace("\x00", "").strip()
+            cleaned = (text or page.extract_text() or "").replace("\x00", "").strip()
+            results.append((cleaned, has_complex))
+    return results
+
+
+def page_texts(reader, file):
+    for text, _ in page_texts_with_flags(reader, file):
+        yield text
 
 
 def safe_cut(text, limit):
@@ -288,11 +343,11 @@ def search_passages(text, limit=1200):
         text = text[cut:]
 
 
-def extract_pdf(data: bytes, *, allow_blank: bool = False) -> list[str]:
+def extract_pdf_with_complex_pages(data: bytes, *, allow_blank: bool = False) -> tuple[list[str], list[int]]:
     import json
     if len(data) > MAX_BYTES or not data.startswith(b"%PDF-"):
         raise ValueError("10MB 이하의 PDF 파일을 첨부해 주세요.")
-    cmd = [sys.executable, "-I", str(Path(__file__).resolve())]
+    cmd = [sys.executable, "-I", str(Path(__file__).resolve()), "--with-complex"]
     if allow_blank:
         cmd.append("--allow-blank")
     try:
@@ -307,10 +362,15 @@ def extract_pdf(data: bytes, *, allow_blank: bool = False) -> list[str]:
     output = json.loads(result.stdout)
     if "error" in output:
         raise ValueError(output["error"])
-    return output["pages"]
+    return output["pages"], output.get("complex_pages", [])
 
 
-def read_pages(data, allow_blank=False):
+def extract_pdf(data: bytes, *, allow_blank: bool = False) -> list[str]:
+    pages, _ = extract_pdf_with_complex_pages(data, allow_blank=allow_blank)
+    return pages
+
+
+def read_pages(data, allow_blank=False, with_complex=False):
     from pypdf import PdfReader
     file = BytesIO(data)
     reader = PdfReader(file)
@@ -319,15 +379,21 @@ def read_pages(data, allow_blank=False):
     if len(reader.pages) > 100:
         return {"error": "PDF를 100쪽 이하로 나눠 주세요."}
     pages = []
+    complex_pages = []
     total = 0
-    for text in page_texts(reader, file):
+    for idx, (text, has_complex) in enumerate(page_texts_with_flags(reader, file), start=1):
         total += len(text)
         if total > MAX_CHARS:
             return {"error": "PDF를 추출 본문 5만 자 이하로 나눠 주세요."}
         pages.append(text)
+        if has_complex:
+            complex_pages.append(idx)
     if not allow_blank and not any(pages):
         return {"error": "텍스트가 없습니다. 스캔 PDF는 OCR 처리 후 첨부해 주세요."}
-    return {"pages": pages}
+    result = {"pages": pages}
+    if with_complex:
+        result["complex_pages"] = complex_pages
+    return result
 
 
 def sections(pages, size):
@@ -358,4 +424,5 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2,) * 2)
         resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
     allow_blank = "--allow-blank" in sys.argv[1:]
-    print(json.dumps(read_pages(sys.stdin.buffer.read(), allow_blank=allow_blank)))
+    with_complex = "--with-complex" in sys.argv[1:]
+    print(json.dumps(read_pages(sys.stdin.buffer.read(), allow_blank=allow_blank, with_complex=with_complex)))
