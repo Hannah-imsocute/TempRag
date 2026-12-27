@@ -682,7 +682,7 @@ class RagService:
             base_url=settings.ollama_base_url,
             client_kwargs={"timeout": timeout},
             reasoning=False,
-            temperature=0.0,
+            temperature=settings.llm_temperature,
             num_ctx=settings.llm_num_ctx,
         )
         self.expand_chain = QUERY_EXPANSION_PROMPT | expand_model | StrOutputParser()
