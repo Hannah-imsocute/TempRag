@@ -204,6 +204,25 @@ class AttachmentParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare_attachment("malware.exe", b"MZ1234")
 
+    def test_bounded_decompression_blocks_hwp_and_zip_bombs(self):
+        import zlib
+        from app.services.attachment_parser import _decompress_hwp_stream_bounded, _read_zip_member_bounded
+
+        raw_payload = b"A" * 50_000
+        comp = zlib.compressobj(level=9, wbits=-15)
+        bomb = comp.compress(raw_payload) + comp.flush()
+        with self.assertRaises(ValueError):
+            _decompress_hwp_stream_bounded(bomb, max_bytes=10_000)
+        self.assertEqual(_decompress_hwp_stream_bounded(bomb, max_bytes=60_000), raw_payload)
+
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", "B" * 30_000)
+        with zipfile.ZipFile(BytesIO(buf.getvalue()), "r") as zf:
+            with self.assertRaises(ValueError):
+                _read_zip_member_bounded(zf, "word/document.xml", remaining_budget=5_000)
+            self.assertEqual(len(_read_zip_member_bounded(zf, "word/document.xml", remaining_budget=40_000)), 30_000)
+
     def test_prepare_image_queues_ocr_task(self):
         with patch("app.services.attachment_parser.normalize_image_bytes", return_value=b"PNGDATA"):
             item = prepare_attachment("캡쳐-1.png", b"RAWIMAGE")

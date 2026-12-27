@@ -32,6 +32,19 @@ ORDER = {
 
 # In-process jobs for the single Uvicorn worker. Only the initiating admin may poll.
 _jobs = {}
+MAX_ADMIN_PDF_BYTES = 100 * 1024 * 1024
+
+
+def _copy_bounded(src: BinaryIO, dst: BinaryIO, max_bytes: int = MAX_ADMIN_PDF_BYTES) -> int:
+    total = 0
+    while True:
+        chunk = src.read(65536)
+        if not chunk:
+            return total
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, "PDF 파일 크기는 100MB 이하만 업로드할 수 있습니다.")
+        dst.write(chunk)
 
 
 @router.get("/jobs/{job_id}")
@@ -53,7 +66,7 @@ async def schedule_pdf(request: Request, admin: Admin, tasks: BackgroundTasks,
     if file:
         copy = UploadFile(TemporaryFile(), filename=file.filename, size=file.size)
         try:
-            await run_in_threadpool(shutil.copyfileobj, file.file, copy.file)
+            await run_in_threadpool(_copy_bounded, file.file, copy.file)
             await copy.seek(0)
         except BaseException:
             await copy.close()

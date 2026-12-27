@@ -129,7 +129,7 @@ async def review_documents(
     remaining_ocr = MAX_OCR_PAGES
 
     for upload in uploads:
-        name = " ".join((upload.filename or "").split())
+        name = " ".join((upload.filename or "").split()).replace("<", "[").replace(">", "]")
         if not name or len(name) > 255:
             raise HTTPException(422, "파일명이 255자 이하인 파일을 선택해 주세요.")
         data = await upload.read(MAX_BYTES + 1)
@@ -147,7 +147,8 @@ async def review_documents(
         names.append(name)
 
     body = ChatRequest(conversation_id=conversation_id, question=question)
-    compare = compare or requests_comparison(question)
+    requested = requests_comparison(question)
+    compare = requested if requested is not None else compare
     mode = "학교 규정과 비교" if compare else "첨부 문서 자체 검토"
     return await chat_response(body, request, user, attachments=prepared, compare=compare, prefix=f"{mode} · {', '.join(names)}\n")
 
@@ -158,10 +159,12 @@ async def stream_chat(body: ChatRequest, request: Request, user: User):
     return await chat_response(body, request, user)
 
 
-def requests_comparison(question):
+def requests_comparison(question) -> bool | None:
     if re.search(r"(비교|대조)\s*(없이|말고|하지|제외)", question):
         return False
-    return bool(re.search(r"(학교\s*규정|학칙|규정).{0,15}(비교|대조|부합|위반|맞는지)(?!하지\s*마)", question))
+    if re.search(r"(학교\s*규정|학칙|규정).{0,15}(비교|대조|부합|위반|맞는지)(?!하지\s*마)", question):
+        return True
+    return None
 
 
 async def chat_response(body, request, user, attachments=None, compare=False, prefix=""):
@@ -237,7 +240,8 @@ async def chat_response(body, request, user, attachments=None, compare=False, pr
                     active = await private.load(connection, chat_id, question, state.rag, history)
                     if active:
                         saved_mode = await connection.fetchval("SELECT compare_documents FROM conversations WHERE id=$1", chat_id)
-                        comparing = requests_comparison(question) or (saved_mode if body.compare is None else body.compare)
+                        requested = requests_comparison(question)
+                        comparing = requested if requested is not None else (saved_mode if body.compare is None else body.compare)
                         await connection.execute("UPDATE conversations SET compare_documents=$2 WHERE id=$1", chat_id, comparing)
                         yield encode_sse("attachments", {"items": await private.metadata(connection, chat_id)})
 

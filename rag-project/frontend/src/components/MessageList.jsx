@@ -10,13 +10,17 @@ const MARKDOWN_COMPONENTS = {
   img({ alt }) { return alt || null; },
   a({ href, children, ...props }) {
     const isPdfLink = typeof href === 'string' && href.startsWith('/api/pdfs/');
+    if (!isPdfLink) {
+      // 첨부 문서 간접 인젝션으로 삽입된 외부 피싱 링크가 클릭되지 않도록 일반 텍스트로 무력화합니다.
+      return <span>{children}</span>;
+    }
     return (
       <a
         {...props}
         href={href}
-        target={isPdfLink ? '_blank' : props.target}
-        rel={isPdfLink ? 'noopener noreferrer' : props.rel}
-        className={isPdfLink ? 'inline-citation-link' : props.className}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-citation-link"
       >
         {children}
       </a>
