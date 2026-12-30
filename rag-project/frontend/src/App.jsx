@@ -42,7 +42,6 @@ function Workspace({ user, onLogout }) {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 700);
   const [view, setView] = useState('chat');
   const [attachment, setAttachment] = useState(null);
-  const [documents, setDocuments] = useState([]);
   const [draft, setDraft] = useState('');
   const [messages, setMessages] = useState([]);
   const [conversations, setConversations] = useState([]);
@@ -89,7 +88,6 @@ function Workspace({ user, onLogout }) {
     selectionRef.current = null;
     setMessages([]);
     setSelectedId(null);
-    setDocuments([]);
     setAttachment(null);
     setDraft('');
     setStatus('');
@@ -117,7 +115,6 @@ function Workspace({ user, onLogout }) {
     try {
       const conversation = await requestJson(`/api/chat/conversations/${id}`, { signal: controller.signal });
       if (selectionRef.current === controller) {
-        setDocuments(conversation.attachments ?? []);
         setMessages(conversation.messages);
         setSelectedId(id);
       }
@@ -128,19 +125,6 @@ function Workspace({ user, onLogout }) {
         selectionRef.current = null;
         setLoading(false);
       }
-    }
-  }
-
-  async function detachDocument(doc) {
-    if (!window.confirm(doc.filename + '의 저장된 본문과 검색 색인을 삭제할까요? 기존 메시지는 유지됩니다.')) return;
-    setDeleting(true);
-    try {
-      await requestJson(`/api/chat/conversations/${selectedId}/attachments/${doc.id}`, { method: 'DELETE' });
-      setDocuments(previous => previous.filter(item => item.id !== doc.id));
-    } catch (problem) {
-      setError(problem.message);
-    } finally {
-      setDeleting(false);
     }
   }
 
@@ -199,7 +183,7 @@ function Workspace({ user, onLogout }) {
         onAccepted() {
           if (!current()) return;
           setDraft('');
-
+          setAttachment(null);
           const names = attachedFiles.map((file) => file.name).join(', ');
           const label = hasFiles ? `${attached.compare ? '학교 규정과 비교' : '첨부 문서 자체 검토'} · ${names}\n` : '';
           setMessages((previous) => [
@@ -207,12 +191,6 @@ function Workspace({ user, onLogout }) {
             { id: `question-${answerId}`, role: 'user', content: label + question },
             { id: answerId, role: 'assistant', content: '', sources: [] },
           ]);
-        },
-        onAttachments(items) {
-          if (current()) {
-            setDocuments(items);
-            if (hasFiles) setAttachment(null);
-          }
         },
         onStatus(message) {
           if (current()) setStatus(message);
@@ -223,7 +201,7 @@ function Workspace({ user, onLogout }) {
         onDelta(chunk) {
           updateAnswer((message) => ({ content: message.content + chunk }));
         },
-      }, controller.signal, hasFiles ? attached : documents[0]);
+      }, controller.signal, hasFiles ? attached : null);
     } catch (problem) {
       if (current() && problem.name === 'AbortError') {
         updateAnswer(() => ({ interrupted: true }));
@@ -276,27 +254,6 @@ function Workspace({ user, onLogout }) {
             </div>
             <div className="composer-region">
               <div className="composer-width">
-                {documents.length > 0 && (
-                  <section className="active-documents" aria-label="현재 검토 문서">
-                    <strong>{attachment ? '새 문서 저장 시 기존 문서 교체' : '검토 중'}</strong>
-                    {documents.map(doc => (
-                      <button type="button" key={doc.id} disabled={isStreaming || deleting}
-                        title={doc.filename + ' 해제'} onClick={() => detachDocument(doc)}>
-                        {doc.filename} · {doc.pages}쪽 ×
-                      </button>
-                    ))}
-                    {!attachment && <>
-                      <select aria-label="후속 질문 검토 방식" disabled={isStreaming || deleting}
-                        value={documents[0].compare ? 'compare' : 'review'}
-                        onChange={e => setDocuments(documents.map(doc => ({ ...doc, compare: e.target.value === 'compare' })))}>
-                        <option value="review">문서 자체 검토</option>
-                        <option value="compare">학교 규정과 비교</option>
-                      </select>
-                      <button type="button" disabled={isStreaming || deleting}
-                        onClick={() => sendQuestion('첨부 문서 전체를 요약해 줘.')}>전체 요약</button>
-                    </>}
-                  </section>
-                )}
                 <Composer attachment={attachment} setAttachment={setAttachment} value={draft} onChange={setDraft} onSubmit={sendQuestion} isStreaming={isStreaming}
                   disabled={deleting} onStop={() => controllerRef.current?.abort()} />
                 {attachment ? null : hasMessages ? (

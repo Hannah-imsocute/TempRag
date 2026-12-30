@@ -20,7 +20,7 @@ export async function streamChat(conversationId, question, callbacks, signal, at
     body.append('compare', String(attachment.compare));
   } else {
     headers['Content-Type'] = 'application/json';
-    body = JSON.stringify({ conversation_id: conversationId, question, compare: attachment?.compare });
+    body = JSON.stringify({ conversation_id: conversationId, question });
   }
   const response = await fetch(hasAttachments ? '/api/chat/review' : '/api/chat/stream', {
     method: 'POST',
@@ -39,7 +39,6 @@ export async function streamChat(conversationId, question, callbacks, signal, at
   const decoder = new TextDecoder();
   let completed = false;
   const parser = createSseParser(({ event, data }) => {
-    if (event === 'attachments') callbacks.onAttachments?.(data.items);
     if (event === 'status') callbacks.onStatus?.(data.message);
     if (event === 'sources') callbacks.onSources?.(data.items || []);
     if (event === 'delta') callbacks.onDelta?.(data.text || '');

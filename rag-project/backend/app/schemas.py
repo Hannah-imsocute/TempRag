@@ -5,7 +5,6 @@ from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
-    compare: bool | None = None
     conversation_id: UUID
     question: str = Field(min_length=1, max_length=3000)
 

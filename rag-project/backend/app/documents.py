@@ -2,12 +2,12 @@ import asyncio
 import logging
 from pathlib import Path
 import shutil
-from tempfile import NamedTemporaryFile, TemporaryFile
+from tempfile import NamedTemporaryFile
 from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pypdf.errors import PyPdfError
@@ -28,71 +28,6 @@ ORDER = {
     "size": "size_bytes DESC",
     "category": "category, lower(filename), filename",
 }
-
-
-# In-process jobs for the single Uvicorn worker. Only the initiating admin may poll.
-_jobs = {}
-MAX_ADMIN_PDF_BYTES = 100 * 1024 * 1024
-
-
-def _copy_bounded(src: BinaryIO, dst: BinaryIO, max_bytes: int = MAX_ADMIN_PDF_BYTES) -> int:
-    total = 0
-    while True:
-        chunk = src.read(65536)
-        if not chunk:
-            return total
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(413, "PDF 파일 크기는 100MB 이하만 업로드할 수 있습니다.")
-        dst.write(chunk)
-
-
-@router.get("/jobs/{job_id}")
-async def job_status(job_id: UUID, admin: Admin):
-    job = _jobs.get(job_id)
-    if not job or job["owner"] != admin["id"]:
-        raise HTTPException(404, "작업을 찾을 수 없습니다.")
-    return job
-
-
-@router.post("/jobs", status_code=202)
-async def schedule_pdf(request: Request, admin: Admin, tasks: BackgroundTasks,
-                       file: UploadFile | None = File(None), document_id: UUID | None = Form(None),
-                       category: str = Form(DEFAULT_CATEGORY), use_vision: bool = Form(False)):
-    if (file is None) == (document_id is None):
-        raise HTTPException(422, "PDF 또는 재색인할 문서 하나를 지정해 주세요.")
-    job_id = uuid4()
-    copy = None
-    if file:
-        copy = UploadFile(TemporaryFile(), filename=file.filename, size=file.size)
-        try:
-            await run_in_threadpool(_copy_bounded, file.file, copy.file)
-            await copy.seek(0)
-        except BaseException:
-            await copy.close()
-            raise
-    job = _jobs[job_id] = dict(owner=admin["id"], state="running", message="페이지 분석 중")
-    request.state.progress = lambda message: job.update(message=message)
-
-    async def run():
-        try:
-            if copy:
-                await upload_pdf(copy, request, admin, category, use_vision)
-            else:
-                await reindex_pdf(document_id, request, admin, use_vision)
-            job.update(state="done", message="색인 완료")
-        except HTTPException as exc:
-            job.update(state="error", message=exc.detail)
-        except Exception:
-            logger.exception("PDF 처리 실패")
-            job.update(state="error", message="PDF 처리 실패")
-        finally:
-            if copy:
-                await copy.close()
-            asyncio.get_running_loop().call_later(1800, _jobs.pop, job_id, None)
-
-    tasks.add_task(run)
-    return {"id": job_id}
 
 
 # 기존 업로드 파일을 PostgreSQL 문서 목록에 등록합니다.
@@ -239,7 +174,6 @@ async def open_pdf(document_id: UUID, request: Request, user: User):
 async def upload_pdf(
     file: UploadFile, request: Request, admin: Admin,
     category: str = Form(default=DEFAULT_CATEGORY),
-    use_vision: bool = Form(default=False),
 ):
     try:
         normalized_category = normalize_category(category)
@@ -253,19 +187,14 @@ async def upload_pdf(
     if await file.read(5) != b"%PDF-":
         raise HTTPException(400, "유효한 PDF 파일이 아닙니다.")
     await file.seek(0)
-    state = request.app.state
     try:
-        if use_vision:
-            raw_bytes = await file.read()
-            await file.seek(0)
-            chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes, filename=name, progress=getattr(request.state, "progress", None))
-        else:
-            chunks = await run_in_threadpool(read_pdf_chunks, file.file, name, getattr(request.state, "progress", None))
+        chunks = await run_in_threadpool(read_pdf_chunks, file.file)
     except (PyPdfError, ValueError) as error:
         raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error
     if not chunks:
         raise HTTPException(422, "PDF에서 추출할 텍스트가 없습니다.")
 
+    state = request.app.state
     path = state.uploads_dir / name
     async with operation(state.db, f"pdf:{name}") as connection:
         if connection is None or path.exists():
@@ -289,7 +218,6 @@ async def upload_pdf(
             with CancelScope(shield=True):
                 await run_in_threadpool(save_pdf, file.file, path)
                 saved = True
-            getattr(request.state, "progress", lambda _: None)("벡터 저장 중")
             indexing_started = True
             await state.rag.index_pdf(document["id"], name, chunks, category=normalized_category)
             return await connection.fetchrow(
@@ -347,70 +275,6 @@ async def update_pdf_category(
         except Exception:
             logger.warning("Weaviate 카테고리 메타데이터 동기화 실패: %s", document_id, exc_info=True)
         return updated
-
-
-# 기존 PDF 문서를 최신 표 파서(선택적 비전 보조 포함)로 다시 색인합니다.
-@router.post("/{document_id}/reindex")
-async def reindex_pdf(
-    document_id: UUID,
-    request: Request,
-    admin: Admin,
-    use_vision: bool = Query(default=False),
-):
-    state = request.app.state
-    document = await state.db.fetchrow("SELECT * FROM pdf_documents WHERE id=$1", document_id)
-    if not document:
-        raise HTTPException(404, "문서를 찾을 수 없습니다.")
-    name = document["filename"]
-    path = state.uploads_dir / name
-    if path.is_symlink() or not path.is_file():
-        raise HTTPException(404, "서버에 원본 PDF 파일이 없어 재색인할 수 없습니다.")
-
-    async with operation(state.db, f"pdf:{name}") as connection:
-        if connection is None:
-            raise HTTPException(409, "문서가 처리 중입니다. 잠시 후 다시 시도해 주세요.")
-        try:
-            if use_vision:
-                raw_bytes = await run_in_threadpool(path.read_bytes)
-                chunks = await state.rag.read_pdf_chunks_with_vision(raw_bytes, filename=name, progress=getattr(request.state, "progress", None))
-            else:
-                def _read_from_disk():
-                    with path.open("rb") as fp:
-                        return read_pdf_chunks(fp, filename=name, progress=getattr(request.state, "progress", None))
-                chunks = await run_in_threadpool(_read_from_disk)
-        except (PyPdfError, ValueError) as error:
-            raise HTTPException(400, "PDF를 읽을 수 없습니다.") from error
-        if not chunks:
-            raise HTTPException(422, "PDF에서 추출할 텍스트가 없습니다.")
-
-        getattr(request.state, "progress", lambda _: None)("임베딩 계산 중")
-        try:
-            embedded = await state.rag.embed_pdf(name, chunks)
-        except EmbeddingError as error:
-            raise HTTPException(503, str(error)) from error
-        # Leave the prior model's collection untouched during migration.
-        target = state.settings.weaviate_collection
-        await connection.execute("UPDATE pdf_documents SET status='indexing' WHERE id=$1", document_id)
-        try:
-            await state.rag.weaviate.delete_pdf(document_id, name, target,
-                                                document["legacy"] and target == document["collection"])
-            await state.rag.weaviate.store_pdf(document_id, name, embedded, category=document["category"])
-            return await connection.fetchrow(
-                f"""UPDATE pdf_documents
-                    SET status='ready', legacy=false, collection=$2, chunk_count=$3
-                    WHERE id=$1 RETURNING {FIELDS}""",
-                document_id, state.settings.weaviate_collection, len(chunks),
-            )
-        except (Exception, asyncio.CancelledError) as error:
-            if target != document["collection"]:
-                with CancelScope(shield=True):
-                    await connection.execute("UPDATE pdf_documents SET status='ready' WHERE id=$1", document_id)
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            if isinstance(error, EmbeddingError):
-                raise HTTPException(503, str(error)) from error
-            logger.exception("PDF 재색인 실패: %s", document_id)
-            raise HTTPException(502, "PDF 재색인에 실패했습니다. 잠시 후 다시 시도해 주세요.") from error
 
 
 # 선택한 PDF와 연결된 벡터를 삭제합니다.

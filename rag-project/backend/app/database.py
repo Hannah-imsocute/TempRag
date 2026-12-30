@@ -25,31 +25,6 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS conversations_user_updated ON conversations(user_id, updated_at DESC);
-ALTER TABLE conversations ADD COLUMN IF NOT EXISTS compare_documents boolean NOT NULL DEFAULT false;
-CREATE TABLE IF NOT EXISTS chat_attachments (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    filename text NOT NULL,
-    skipped integer[] NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS attachments_chat ON chat_attachments(conversation_id);
-CREATE TABLE IF NOT EXISTS chat_attachment_pages (
-    attachment_id bigint REFERENCES chat_attachments(id) ON DELETE CASCADE,
-    page_no integer NOT NULL,
-    content text NOT NULL,
-    PRIMARY KEY(attachment_id, page_no)
-);
-CREATE TABLE IF NOT EXISTS chat_attachment_chunks (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    attachment_id bigint NOT NULL,
-    page_no integer NOT NULL,
-    content text NOT NULL,
-    model text NOT NULL,
-    embedding real[] NOT NULL,
-    FOREIGN KEY (attachment_id, page_no) REFERENCES chat_attachment_pages ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS chunks_attachment ON chat_attachment_chunks(attachment_id);
-
 
 CREATE TABLE IF NOT EXISTS messages (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-import os
 from pathlib import Path
 
 import asyncpg
@@ -66,44 +65,21 @@ async def lifespan(app: FastAPI):
             await weaviate_client.close()
 
 
-_ENABLE_DOCS = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
-app = FastAPI(
-    title="학교 규정 챗봇",
-    lifespan=lifespan,
-    docs_url="/docs" if _ENABLE_DOCS else None,
-    redoc_url="/redoc" if _ENABLE_DOCS else None,
-    openapi_url="/openapi.json" if _ENABLE_DOCS else None,
-)
+app = FastAPI(title="학교 규정 챗봇", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(chats.router)
 app.include_router(documents.router)
 
-CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; "
-    "img-src 'self' data: blob:; "
-    "style-src 'self' 'unsafe-inline'; "
-    "script-src 'self'; "
-    "object-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'; "
-    "form-action 'self'"
-)
 
-
-# API 요청의 출처 검증과 전 응답의 보안·캐시 헤더를 적용합니다.
+# API 요청의 출처와 응답 캐시 정책을 처리합니다.
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
-    is_api = request.url.path.startswith("/api/")
-    if is_api and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
         return JSONResponse({"detail": "같은 사이트에서 요청해 주세요."}, status_code=403)
     response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if not request.url.path.endswith("/file"):
-        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-    if is_api:
-        response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 project_dir = Path(__file__).resolve().parents[2]

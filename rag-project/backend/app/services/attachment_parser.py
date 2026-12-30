@@ -8,13 +8,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-from app.services.pdf_review import MAX_BYTES, MAX_CHARS, extract_pdf, extract_pdf_with_complex_pages, format_rows
+from app.services.pdf_review import MAX_BYTES, MAX_CHARS, extract_pdf, format_rows
 
 MAX_FILES = 5
 MAX_TOTAL_BYTES = 25 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
-MAX_HWP_SECTION_BYTES = 20 * 1024 * 1024
-MAX_IMAGE_PIXELS = 25_000_000
 MAX_IMAGE_EDGE = 1600
 MAX_OCR_PAGES = 10
 MIN_TEXT_CHARS_FOR_NON_SCAN = 15
@@ -33,7 +31,7 @@ HWP_EXTENDED_CONTROLS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 1
 
 @dataclass
 class PendingOcrPage:
-    """비전 LLM(gemma3:12b) OCR이 필요한 페이지/이미지 항목."""
+    """비전 LLM(gemma3) OCR이 필요한 페이지/이미지 항목."""
     page_index: int  # pages 리스트 내 인덱스
     label: str
     image_bytes: bytes
@@ -46,7 +44,6 @@ class PreparedAttachment:
     pages: list[str]
     ocr_tasks: list[PendingOcrPage] = field(default_factory=list)
     skipped_ocr_pages: list[int] = field(default_factory=list)
-    selected: set[int] | None = None
 
 
 def _local_name(tag: str) -> str:
@@ -59,36 +56,6 @@ def _validate_zip_size(zf: zipfile.ZipFile) -> None:
         raise ValueError("압축 해제 크기가 너무 큰 문서입니다.")
 
 
-def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, remaining_budget: int) -> bytes:
-    """ZIP 헤더의 file_size를 신뢰하지 않고 실제 해제 스트림 바이트 상한을 강제합니다."""
-    if remaining_budget <= 0:
-        raise ValueError("압축 해제 크기가 너무 큰 문서입니다.")
-    chunks: list[bytes] = []
-    read_total = 0
-    with zf.open(name, "r") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            read_total += len(chunk)
-            if read_total > remaining_budget:
-                raise ValueError("압축 해제 크기가 너무 큰 문서입니다.")
-            chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def _decompress_hwp_stream_bounded(data: bytes, max_bytes: int = MAX_HWP_SECTION_BYTES) -> bytes:
-    """HWP5 raw-deflate 스트림을 상한 내로만 해제해 압축폭탄(OOM)을 방지합니다."""
-    decomp = zlib.decompressobj(-15)
-    out = decomp.decompress(data, max_bytes + 1)
-    if len(out) > max_bytes or decomp.unconsumed_tail:
-        raise ValueError("압축 해제 크기가 너무 큰 HWP 파일입니다.")
-    tail = decomp.flush(max_bytes + 1 - len(out))
-    if len(out) + len(tail) > max_bytes:
-        raise ValueError("압축 해제 크기가 너무 큰 HWP 파일입니다.")
-    return out + tail
-
-
 def normalize_image_bytes(data: bytes) -> bytes:
     """이미지를 검증하고 비전 LLM 입력에 적합한 PNG 바이트로 정규화합니다."""
     if not data or len(data) > MAX_BYTES:
@@ -96,15 +63,12 @@ def normalize_image_bytes(data: bytes) -> bytes:
     from PIL import Image, ImageOps, UnidentifiedImageError
     try:
         with Image.open(BytesIO(data)) as img:
-            width, height = img.size
-            if width <= 0 or height <= 0:
-                raise ValueError("올바른 이미지 파일이 아닙니다.")
-            if width * height > MAX_IMAGE_PIXELS:
-                raise ValueError("이미지 해상도가 너무 큽니다. 크기를 줄여 첨부해 주세요.")
             img = ImageOps.exif_transpose(img)
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             width, height = img.size
+            if width <= 0 or height <= 0:
+                raise ValueError("올바른 이미지 파일이 아닙니다.")
             longest = max(width, height)
             if longest > MAX_IMAGE_EDGE:
                 scale = MAX_IMAGE_EDGE / longest
@@ -112,8 +76,6 @@ def normalize_image_bytes(data: bytes) -> bytes:
             out = BytesIO()
             img.save(out, format="PNG", optimize=True)
             return out.getvalue()
-    except Image.DecompressionBombError:
-        raise ValueError("이미지 해상도가 너무 큽니다. 크기를 줄여 첨부해 주세요.") from None
     except UnidentifiedImageError:
         raise ValueError("지원하지 않거나 손상된 이미지 파일입니다.") from None
 
@@ -158,8 +120,7 @@ def extract_docx(data: bytes) -> list[str]:
         _validate_zip_size(zf)
         if "word/document.xml" not in zf.namelist():
             raise ValueError("DOCX 본문(word/document.xml)을 찾을 수 없습니다.")
-        raw_doc = _read_zip_member_bounded(zf, "word/document.xml", MAX_ZIP_UNCOMPRESSED_BYTES)
-        root = ET.fromstring(raw_doc)
+        root = ET.fromstring(zf.read("word/document.xml"))
 
     body = next((elem for elem in root.iter() if _local_name(elem.tag) == "body"), None)
     if body is None:
@@ -249,12 +210,7 @@ def extract_hwpx(data: bytes) -> list[str]:
         )
         if not section_names:
             raise ValueError("HWPX 본문 섹션을 찾을 수 없습니다.")
-        raw_sections = []
-        remaining = MAX_ZIP_UNCOMPRESSED_BYTES
-        for name in section_names:
-            chunk = _read_zip_member_bounded(zf, name, remaining)
-            remaining -= len(chunk)
-            raw_sections.append(chunk)
+        raw_sections = [zf.read(name) for name in section_names]
 
     pages: list[str] = []
     total = 0
@@ -451,7 +407,7 @@ def extract_hwp(data: bytes) -> list[str]:
             stream_data = ole.openstream(entry).read()
             if compressed:
                 try:
-                    stream_data = _decompress_hwp_stream_bounded(stream_data)
+                    stream_data = zlib.decompress(stream_data, -15)
                 except zlib.error:
                     continue
             text = parse_hwp5_section(stream_data)
@@ -514,9 +470,7 @@ def prepare_attachment(filename: str, data: bytes, remaining_ocr_budget: int = M
         )
 
     if ext == ".pdf":
-        pages, complex_pages = extract_pdf_with_complex_pages(data, allow_blank=True)
-        from .docling_parser import refine_pages
-        refine_pages(data, pages, complex_pages, filename)
+        pages = extract_pdf(data, allow_blank=True)
         blank_indices = [
             idx for idx, text in enumerate(pages)
             if len(text.strip()) < MIN_TEXT_CHARS_FOR_NON_SCAN

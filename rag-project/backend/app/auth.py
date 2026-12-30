@@ -1,8 +1,6 @@
 import hashlib
 import hmac
 import secrets
-import time
-from collections import deque
 from typing import Annotated
 
 import asyncpg
@@ -15,47 +13,6 @@ from app.config import Settings
 router = APIRouter(prefix="/api/auth")
 COOKIE = "rag_session"
 SESSION_SECONDS = 7 * 24 * 3600
-
-# 로그인 브루트포스 및 무제한 계정 생성을 방지하는 인메모리 슬라이딩 윈도우 레이트리미터입니다.
-LOGIN_WINDOW_SECONDS = 300
-LOGIN_MAX_FAILS_PER_USER = 10
-LOGIN_MAX_FAILS_PER_IP = 30
-REGISTER_WINDOW_SECONDS = 900
-REGISTER_MAX_PER_IP = 5
-_RATE_BUCKETS: dict[str, deque[float]] = {}
-
-
-def _client_ip(request: Request) -> str:
-    return request.client.host if request.client and request.client.host else "unknown"
-
-
-def _prune_bucket(key: str, window: int, now: float) -> deque[float]:
-    bucket = _RATE_BUCKETS.get(key)
-    if bucket is None:
-        return deque()
-    cutoff = now - window
-    while bucket and bucket[0] <= cutoff:
-        bucket.popleft()
-    if not bucket:
-        _RATE_BUCKETS.pop(key, None)
-    return bucket
-
-
-def _check_rate_limit(key: str, limit: int, window: int, detail: str) -> None:
-    now = time.monotonic()
-    if len(_RATE_BUCKETS) > 4096:
-        for existing in list(_RATE_BUCKETS):
-            _prune_bucket(existing, max(LOGIN_WINDOW_SECONDS, REGISTER_WINDOW_SECONDS), now)
-    bucket = _prune_bucket(key, window, now)
-    if len(bucket) >= limit:
-        raise HTTPException(429, detail)
-
-
-def _record_rate_event(key: str, window: int) -> None:
-    now = time.monotonic()
-    bucket = _prune_bucket(key, window, now)
-    bucket.append(now)
-    _RATE_BUCKETS[key] = bucket
 
 
 class Credentials(BaseModel):
@@ -145,9 +102,6 @@ async def open_session(request: Request, response: Response, user: asyncpg.Recor
 # 일반 사용자 계정을 만들고 로그인합니다.
 @router.post("/register", status_code=201)
 async def register(body: Credentials, request: Request, response: Response):
-    ip = _client_ip(request)
-    reg_key = f"reg:{ip}"
-    _check_rate_limit(reg_key, REGISTER_MAX_PER_IP, REGISTER_WINDOW_SECONDS, "잠시 후 다시 가입을 시도해 주세요.")
     username = body.username.lower()
     if username == request.app.state.settings.admin_username.lower():
         raise HTTPException(409, "이미 사용 중인 아이디입니다.")
@@ -161,29 +115,19 @@ async def register(body: Credentials, request: Request, response: Response):
     )
     if not user:
         raise HTTPException(409, "이미 사용 중인 아이디입니다.")
-    _record_rate_event(reg_key, REGISTER_WINDOW_SECONDS)
     return await open_session(request, response, user)
 
 
 # 아이디와 비밀번호를 검증하고 로그인합니다.
 @router.post("/login")
 async def login(body: Credentials, request: Request, response: Response):
-    ip = _client_ip(request)
-    username = body.username.lower()
-    user_key = f"login:{ip}:{username}"
-    ip_key = f"login_ip:{ip}"
-    _check_rate_limit(user_key, LOGIN_MAX_FAILS_PER_USER, LOGIN_WINDOW_SECONDS, "로그인 시도가 너무 많습니다. 5분 후 다시 시도해 주세요.")
-    _check_rate_limit(ip_key, LOGIN_MAX_FAILS_PER_IP, LOGIN_WINDOW_SECONDS, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.")
     user = await request.app.state.db.fetchrow(
-        "SELECT id, username, password_hash, role FROM users WHERE username=$1", username
+        "SELECT id, username, password_hash, role FROM users WHERE username=$1", body.username.lower()
     )
     salt = bytes.fromhex(user["password_hash"].split(":")[0]) if user else bytes(16)
     digest = await run_in_threadpool(password_hash, body.password, salt)
     if not user or not hmac.compare_digest(digest, user["password_hash"]):
-        _record_rate_event(user_key, LOGIN_WINDOW_SECONDS)
-        _record_rate_event(ip_key, LOGIN_WINDOW_SECONDS)
         raise HTTPException(401, "아이디 또는 비밀번호를 확인해 주세요.")
-    _RATE_BUCKETS.pop(user_key, None)
     return await open_session(request, response, user)
 
 

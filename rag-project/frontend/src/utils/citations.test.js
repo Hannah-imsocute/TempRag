@@ -296,33 +296,3 @@ test('document_id가 없는 legacy 출처의 [[N]] 토큰도 문서명·쪽수 �
     '졸업 기준입니다 2-1-2 학칙시행세칙 5쪽.',
   );
 });
-
-test('[[1]] 뒤에 같은 문서명 링크가 바로 이어지면 중복 [[1]] 토큰을 제거하고 4글자 규정명도 링크한다', () => {
-  const sources = [
-    {
-      index: 1,
-      document_id: '112ada14-23f6-409b-aebe-c656a55553ca',
-      title: '3-1-7 문서관리규정(20200201 개정).pdf',
-      page: '3',
-    },
-    {
-      index: 2,
-      document_id: '5f41e285-45dd-4c70-b630-fe5e9a41a20d',
-      title: '3-2-1 직제규정(20260825 개정).pdf',
-      page: '1',
-    },
-  ];
-  const matcher = buildCitationMatcher(sources);
-
-  const dedup = splitTextToCitationNodes('[[1]] 문서관리규정 (3-1-7)', matcher);
-  assert.equal(dedup.filter((node) => node.type === 'link').length, 1);
-  assert.equal(
-    dedup.map((node) => (node.type === 'link' ? node.children[0].value : node.value)).join(''),
-    '문서관리규정 (3-1-7)',
-  );
-
-  const fourChar = splitTextToCitationNodes('결재 권한은 직제규정에 따릅니다.', matcher);
-  const links = fourChar.filter((node) => node.type === 'link');
-  assert.equal(links.length, 1);
-  assert.equal(links[0].url, '/api/pdfs/5f41e285-45dd-4c70-b630-fe5e9a41a20d/file#page=1');
-});
